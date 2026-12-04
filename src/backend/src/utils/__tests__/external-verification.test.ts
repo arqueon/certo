@@ -7,6 +7,7 @@ import { issuerDidDocument } from '../issuer-did'
 import { fixture } from '../../api/credential/services/__tests__/interop-fixture'
 import openBadge from '../../api/credential/services/open-badge'
 import verification from '../../api/credential/services/verification'
+import * as safeFetchModule from '../external-verification/safe-fetch'
 
 const vector = (name: string) => JSON.parse(readFileSync(join(__dirname, 'fixtures', 'ecdsa-sd-2023', name), 'utf8'))
 const W3C_CONTEXTS = { 'https://w3id.org/citizenship/v4rc1': vector('citizenship-v4rc1-context.json') }
@@ -181,7 +182,7 @@ describe('eddsa-rdfc-2022 and Bitstring status through the external path', () =>
     served.set(list.id, list)
     const result = await verifyExternalCredential(vc, { fetchJson })
     expect(result.verified).toBe(false)
-    expect(check(result, 'not_revoked')).toEqual({ check: 'not_revoked', result: 'error', message: 'The issuer has revoked the credential' })
+    expect(check(result, 'not_revoked')).toEqual({ check: 'not_revoked', result: 'error', reason: 'revoked', message: 'The issuer has revoked the credential' })
     expect(check(result, 'proof').result).toBe('success')
   })
 
@@ -253,6 +254,11 @@ describe('strict profile: what is checked is what was signed', () => {
         statusListCredential: 'https://status.example.net/1' }
     }],
     ['two proofs', (vc: any) => { vc.proof = [vc.proof, vc.proof] }],
+    ['an expanded property IRI', (vc: any) => { vc['https://www.w3.org/2018/credentials#validUntil'] = '2027-01-01T00:00:00Z' }],
+    ['a status list that is not https', (vc: any) => {
+      vc.credentialStatus = { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '1',
+        statusListCredential: 'did:web:status.example.net' }
+    }],
   ])('refuses %s before verifying', async (_label, change) => {
     const credential = vector('ob3-did-key-disclosed.json')
     change(credential)
@@ -268,6 +274,7 @@ describe('strict profile: what is checked is what was signed', () => {
     const small = `u${gzipSync(Buffer.alloc(16 * 1024)).toString('base64url')}`
     expect(() => assertStatusList('https://status.example.net/1', list(small))).not.toThrow()
     expect(() => assertStatusList('https://status.example.net/1', list(small, 'https://status.example.net/2'))).toThrow('identify')
+    expect(() => assertStatusList('https://status.example.net/1', { credentialSubject: { encodedList: small } })).toThrow('identify')
     // ~1 KB on the wire, 64 MiB once inflated.
     const bomb = `u${gzipSync(Buffer.alloc(64 * 1024 * 1024)).toString('base64url')}`
     expect(bomb.length).toBeLessThan(200 * 1024)
@@ -279,6 +286,9 @@ describe('strict profile: what is checked is what was signed', () => {
     const loader = await externalDocumentLoader({ fetchJson })
     for (let i = 0; i < MAX_REMOTE_READS; i++) await loader(`did:web:host${i}.example.net`)
     await expect(loader('did:web:one-more.example.net')).rejects.toThrow('Too many remote documents')
+    expect(fetchJson).toHaveBeenCalledTimes(MAX_REMOTE_READS)
+    // Reading a document again in the same verification is free.
+    await expect(loader('did:web:host0.example.net')).resolves.toBeDefined()
     expect(fetchJson).toHaveBeenCalledTimes(MAX_REMOTE_READS)
   })
 })
@@ -316,6 +326,25 @@ describe('stored (imported) credentials of other issuers', () => {
     const result = await verification.processCredentialResult(stored(vector('ob3-did-key-disclosed.json')) as any)
     expect(result.verified).toBe(true)
     expect(result.checks.map((entry: any) => entry.check)).toEqual(['format', 'proof', 'issuer', 'valid_from', 'expiration', 'not_revoked'])
+  })
+
+  test('a stored status-bearing credential: one read of each remote document, status reported', async () => {
+    const { record, strapi: issuing, services, status } = await fixture()
+    const did = await issuerDidDocument(issuing)
+    const list = await services['api::revocation-list.revocation-list'].serializeCredential(status)
+    ;(global as any).strapi = { config: { get: () => 'https://portal.example' },
+      service: () => ({ serializeCredential: async () => ({}) }) }
+    record.statusList = null
+    record.statusListIndex = null
+    const read = jest.spyOn(safeFetchModule, 'safeFetchJson').mockImplementation(async (url: string) =>
+      ({ url, body: url.endsWith('/.well-known/did.json') ? did : list }))
+    try {
+      const result = await verification.processCredentialResult(record)
+      expect(result.verified).toBe(true)
+      expect(check(result, 'not_revoked').result).toBe('success')
+      expect(read.mock.calls.map(([url]) => url).sort()).toEqual([
+        'https://issuer.example.test/.well-known/did.json', list.id].sort())
+    } finally { read.mockRestore() }
   })
 
   test('a stored row that no longer matches the signed document fails', async () => {
