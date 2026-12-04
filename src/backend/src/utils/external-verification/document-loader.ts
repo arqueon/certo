@@ -12,6 +12,7 @@
  * `did:key` is computed locally. A DID the instance itself publishes is
  * answered by `resolveLocalDid`, without the network.
  */
+import { gunzipSync } from 'node:zlib'
 import { didWebDocumentUrl } from '../did-web'
 import { safeFetchJson } from './safe-fetch'
 
@@ -28,25 +29,67 @@ export interface ExternalLoaderOptions {
 }
 
 const CACHE_TTL_MS = 5 * 60 * 1000
-const CACHE_MAX = 256
-const cache = new Map<string, { expires: number; value: Promise<any> }>()
+const CACHE_MAX_ENTRIES = 256
+const CACHE_MAX_BYTES = 8 * 1024 * 1024
+/** Remote reads one verification may trigger (DID documents + status lists). */
+export const MAX_REMOTE_READS = 6
+/** Largest decompressed Bitstring status list accepted (16 Mi entries). */
+export const MAX_STATUS_LIST_BYTES = 2 * 1024 * 1024
 
-/** Remote documents are cached briefly so one credential cannot fan out repeated fetches. */
+const cache = new Map<string, { expires: number; bytes: number; value: Promise<any> }>()
+let cachedBytes = 0
+const evict = (url: string) => {
+  const entry = cache.get(url)
+  if (!entry) return
+  cachedBytes -= entry.bytes
+  cache.delete(url)
+}
+
+/** Remote documents are cached briefly (bounded by count and size) so one
+ * credential cannot make the server repeat a fetch. */
 export function cachedFetchJson(fetchJson: JsonFetcher): JsonFetcher {
   return url => {
     const now = Date.now()
     const hit = cache.get(url)
     if (hit && hit.expires > now) return hit.value.then(value => structuredClone(value))
-    const value = fetchJson(url)
-    cache.set(url, { expires: now + CACHE_TTL_MS, value })
-    value.catch(() => cache.delete(url))
-    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value)
-    return value.then(result => structuredClone(result))
+    evict(url)
+    const entry = { expires: now + CACHE_TTL_MS, bytes: 0, value: fetchJson(url) }
+    cache.set(url, entry)
+    entry.value.then(value => {
+      if (cache.get(url) !== entry) return
+      entry.bytes = JSON.stringify(value ?? null).length
+      cachedBytes += entry.bytes
+      while (cache.size > CACHE_MAX_ENTRIES || cachedBytes > CACHE_MAX_BYTES) evict(cache.keys().next().value)
+    }, () => { if (cache.get(url) === entry) evict(url) })
+    return entry.value.then(result => structuredClone(result))
   }
 }
 
 export function clearExternalDocumentCache() {
   cache.clear()
+  cachedBytes = 0
+}
+
+/** Remote documents may only use bundled contexts, as plain URLs. */
+function assertClosedContexts(document: any, known: (url: string) => boolean, what: string) {
+  const contexts = [].concat(document?.['@context'] ?? [])
+  if (contexts.some(context => typeof context !== 'string' || !known(context))) {
+    throw new Error(`The ${what} uses a JSON-LD context outside the closed list`)
+  }
+}
+
+/** A status list must say it is the list at that URL, and must not inflate
+ * beyond a sane size (the decompression happens later, inside the library). */
+export function assertStatusList(url: string, document: any) {
+  if (document?.id !== undefined && document.id !== url) throw new Error('The status list does not identify itself as the declared URL')
+  const encoded = document?.credentialSubject?.encodedList
+  if (typeof encoded !== 'string' || encoded.length > 2 * 1024 * 1024) throw new Error('The status list has no usable encodedList')
+  const base64url = encoded.startsWith('u') ? encoded.slice(1) : encoded
+  try {
+    gunzipSync(Buffer.from(base64url, 'base64url'), { maxOutputLength: MAX_STATUS_LIST_BYTES })
+  } catch {
+    throw new Error('The status list is not a valid gzip bitstring of acceptable size')
+  }
 }
 
 const defaultFetchJson: JsonFetcher = async url => (await safeFetchJson(url, {
@@ -63,6 +106,9 @@ function staticContexts() {
     // Its default DID resolver would fetch did:web itself; DIDs are resolved
     // below instead, so this one only ever refuses.
     loader.setDidResolver({ get: async () => { throw new Error('DID resolution is not done by the context loader') } })
+    // Multikey (P-256/P-384/Ed25519 keys in DID documents) is not in that bundle.
+    const multikey = await import('@digitalbazaar/multikey-context')
+    for (const [url, context] of multikey.contexts) loader.addStatic(url, context)
     const urls = [...((loader as any).documents as Map<string, unknown>).keys()]
     const built = loader.build()
     return { load: async (url: string) => built(url), urls }
@@ -112,9 +158,16 @@ function didKeyDriver() {
 
 export async function externalDocumentLoader(options: ExternalLoaderOptions = {}) {
   const statics = await staticContexts()
-  const fetchJson = cachedFetchJson(options.fetchJson ?? defaultFetchJson)
+  const cachedFetch = cachedFetchJson(options.fetchJson ?? defaultFetchJson)
+  let reads = 0
+  const fetchJson: JsonFetcher = url => {
+    if (++reads > MAX_REMOTE_READS) return Promise.reject(new Error('Too many remote documents for one credential'))
+    return cachedFetch(url)
+  }
   const remote = new Set(options.remoteDocuments || [])
   const extra = new Map(Object.entries(options.extraContexts || {}))
+  const bundled = new Set(statics.urls)
+  const known = (context: string) => bundled.has(context) || extra.has(context)
   const wrap = (url: string, document: any) => ({ contextUrl: null, documentUrl: url, document })
 
   return async (url: string) => {
@@ -141,6 +194,7 @@ export async function externalDocumentLoader(options: ExternalLoaderOptions = {}
           throw wrapped
         }
         if (document?.id !== did) throw new Error(`The DID document does not describe ${did}`)
+        assertClosedContexts(document, known, 'DID document')
         return wrap(url, url === did ? document : didDocumentNode(document, url))
       }
       throw new Error(`Unsupported DID method: ${did.split(':').slice(0, 2).join(':')}`)
@@ -150,7 +204,12 @@ export async function externalDocumentLoader(options: ExternalLoaderOptions = {}
     } catch {
       // Not a bundled context: only the credential's own status lists may be read.
     }
-    if (remote.has(url)) return wrap(url, await fetchJson(url))
+    if (remote.has(url)) {
+      const list = await fetchJson(url)
+      assertClosedContexts(list, known, 'status list')
+      assertStatusList(url, list)
+      return wrap(url, list)
+    }
     throw new Error(`Document is not in the closed list of contexts: ${url}`)
   }
 }

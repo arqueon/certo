@@ -52,10 +52,21 @@ export const SAFE_FETCH_DEFAULTS = Object.freeze({ maxBytes: 1024 * 1024, timeou
 
 const BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.lan']
 
+// ipaddr.js calls these IPv6 ranges plain "unicast"; none is a public server.
+const IPV6_NOT_PUBLIC = ['64:ff9b:1::/48', '2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20', '5f00::/16']
+  .map(range => ipaddr.parseCIDR(range))
+
 /** Only globally routable unicast addresses are acceptable destinations. */
 export function isPublicAddress(address: string): boolean {
   try {
-    return ipaddr.process(address).range() === 'unicast'
+    const parsed = ipaddr.process(address)
+    if (parsed.range() !== 'unicast') return false
+    if (parsed.kind() === 'ipv6') {
+      // Global unicast is 2000::/3; this also rules out site-local fec0::/10.
+      if (!parsed.match(ipaddr.parseCIDR('2000::/3'))) return false
+      if (IPV6_NOT_PUBLIC.some(range => parsed.match(range))) return false
+    }
+    return true
   } catch {
     return false
   }
@@ -88,13 +99,20 @@ const systemLookup: LookupAll = async hostname =>
   (await dnsLookup(hostname, { all: true, verbatim: true })).map(({ address, family }) => ({ address, family }))
 
 /** Resolve and require every answer to be public, so no answer can be internal. */
-export async function resolvePublic(url: URL, lookup: LookupAll = systemLookup): Promise<ResolvedAddress> {
+export async function resolvePublic(url: URL, lookup: LookupAll = systemLookup, signal?: AbortSignal): Promise<ResolvedAddress> {
   const host = url.hostname.replace(/^\[|\]$/g, '')
   if (ipaddr.isValid(host)) return { address: host, family: ipaddr.parse(host).kind() === 'ipv6' ? 6 : 4 }
   let addresses: ResolvedAddress[]
+  // The deadline covers DNS too: a slow resolver must not hold the request.
+  const aborted = new Promise<never>((_, reject) => {
+    if (!signal) return
+    const fail = () => reject(new SafeFetchError('timeout', url.href, 'The request timed out'))
+    if (signal.aborted) fail(); else signal.addEventListener('abort', fail, { once: true })
+  })
   try {
-    addresses = await lookup(host)
-  } catch {
+    addresses = await Promise.race([lookup(host), aborted])
+  } catch (error) {
+    if (error instanceof SafeFetchError) throw error
     throw new SafeFetchError('dns', url.href, 'The host name could not be resolved')
   }
   if (!addresses.length) throw new SafeFetchError('dns', url.href, 'The host name could not be resolved')
@@ -119,13 +137,14 @@ function requestOnce(url: URL, pinned: ResolvedAddress, options: Required<Pick<S
       signal: options.signal,
     }, response => {
       const status = response.statusCode || 0
+      // Bodies that are not read are not drained either: close the socket.
       if (status >= 300 && status < 400) {
-        response.resume()
+        response.destroy()
         resolve({ status, location: response.headers.location })
         return
       }
       if (status !== 200) {
-        response.resume()
+        response.destroy()
         resolve({ status })
         return
       }
@@ -152,8 +171,28 @@ function requestOnce(url: URL, pinned: ResolvedAddress, options: Required<Pick<S
   })
 }
 
+// Outbound verification requests in flight, process-wide.
+const MAX_CONCURRENT = 8
+let inFlight = 0
+const waiting: Array<() => void> = []
+async function withSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (inFlight >= MAX_CONCURRENT) await new Promise<void>(resolve => waiting.push(resolve))
+  inFlight++
+  try {
+    return await task()
+  } finally {
+    inFlight--
+    waiting.shift()?.()
+  }
+}
+
 /** GET a JSON document from a public HTTPS server. Returns the parsed body and the final URL. */
 export async function safeFetchJson(raw: string, options: SafeFetchOptions = {}): Promise<{ url: string; body: any }> {
+  assertSafeUrl(raw)
+  return withSlot(() => fetchJsonNow(raw, options))
+}
+
+async function fetchJsonNow(raw: string, options: SafeFetchOptions): Promise<{ url: string; body: any }> {
   const maxBytes = options.maxBytes ?? SAFE_FETCH_DEFAULTS.maxBytes
   const timeoutMs = options.timeoutMs ?? SAFE_FETCH_DEFAULTS.timeoutMs
   const maxRedirects = options.maxRedirects ?? SAFE_FETCH_DEFAULTS.maxRedirects
@@ -164,8 +203,7 @@ export async function safeFetchJson(raw: string, options: SafeFetchOptions = {})
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     for (let hop = 0; ; hop++) {
-      const pinned = await resolvePublic(url, options.lookup)
-      if (controller.signal.aborted) throw new SafeFetchError('timeout', url.href, 'The request timed out')
+      const pinned = await resolvePublic(url, options.lookup, controller.signal)
       let result: HopResult
       try {
         result = await requestOnce(url, pinned, { accept, maxBytes, request, signal: controller.signal })

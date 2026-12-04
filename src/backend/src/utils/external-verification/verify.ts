@@ -13,7 +13,7 @@
  * It then folds verifier-core's results into a short, brand-neutral list:
  * what was checked and, for each failure, why.
  */
-import { externalDocumentLoader, type ExternalLoaderOptions } from './document-loader'
+import { bundledContextUrls, externalDocumentLoader, type ExternalLoaderOptions } from './document-loader'
 
 export type CheckId = 'format' | 'proof' | 'issuer' | 'valid_from' | 'expiration' | 'not_revoked'
 export type CheckResult = 'success' | 'error' | 'warning' | 'skipped'
@@ -130,8 +130,9 @@ function fold(credential: any, core: any): VerificationCheck[] {
   const revocation = byId.get('cryptographic.status.bitstring')
   if (revocation?.outcome?.status === 'success') {
     const listIssuer = byId.get('cryptographic.status.list-issuer')
+    // A list signed by someone else could clear a revoked bit: not accepted.
     checks.push(listIssuer?.outcome?.status === 'failure'
-      ? { check: 'not_revoked', result: 'warning', message: `Not revoked, but ${problemsOf(listIssuer) || 'the status list has another issuer'}` }
+      ? { check: 'not_revoked', result: 'error', message: 'The status list is not issued by the credential issuer' }
       : { check: 'not_revoked', result: 'success' })
   } else if (revocation?.outcome?.status === 'failure') {
     const types = typesOf(revocation)
@@ -139,12 +140,64 @@ function fold(credential: any, core: any): VerificationCheck[] {
       : types.some(type => type.endsWith('#CREDENTIAL_SUSPENDED')) ? 'The issuer has suspended the credential'
         : `The status list could not be checked: ${problemsOf(revocation) || 'unknown error'}`
     checks.push({ check: 'not_revoked', result: 'error', message })
-  } else if (statusListUrls(credential).length === 0 && credential?.credentialStatus === undefined) {
+  } else if (credential?.credentialStatus === undefined) {
     checks.push({ check: 'not_revoked', result: 'skipped', message: 'The credential declares no revocation list' })
+  } else if (status('cryptographic.proof.signature') === 'success') {
+    // A declared status must give a definite answer.
+    checks.push({ check: 'not_revoked', result: 'error', message: 'The declared status could not be checked' })
   } else {
     checks.push({ check: 'not_revoked', result: 'skipped', message: 'Not checked without a valid signature' })
   }
   return checks
+}
+
+export const MAX_STATUS_ENTRIES = 3
+const CHECK_ORDER: CheckId[] = ['format', 'proof', 'issuer', 'valid_from', 'expiration', 'not_revoked']
+
+/** The six checks, always in the same order; the ones not reached are skipped. */
+function complete(checks: VerificationCheck[]): VerificationCheck[] {
+  return CHECK_ORDER.map(id => checks.find(check => check.check === id)
+    || { check: id, result: 'skipped', message: 'Not checked' })
+}
+
+/**
+ * The signature covers the RDF graph, while the checks read JSON properties.
+ * Anything that lets the two diverge (inline or nested contexts, keyword
+ * aliases, `@`-keys, status entries the checker would skip) is refused, so
+ * what is checked is what was signed.
+ */
+export function strictProfileProblem(credential: any, knownContext: (url: string) => boolean): string | null {
+  const contexts = [].concat(credential['@context'] ?? [])
+  if (!contexts.length || contexts.some(context => typeof context !== 'string')) {
+    return 'Only JSON-LD contexts given as URLs are supported'
+  }
+  const unknown = contexts.find(context => !knownContext(context))
+  if (unknown) return `The JSON-LD context ${unknown} is not in the closed list`
+  const stack: Array<{ value: any; root: boolean }> = [{ value: credential, root: true }]
+  let nodes = 0
+  while (stack.length) {
+    const { value, root } = stack.pop()!
+    if (++nodes > 20000) return 'The credential is too large'
+    if (Array.isArray(value)) { for (const item of value) stack.push({ value: item, root: false }); continue }
+    if (!value || typeof value !== 'object') continue
+    for (const [key, child] of Object.entries(value)) {
+      if (key.startsWith('@') && !(root && key === '@context')) return `JSON-LD keyword ${key} is not supported`
+      if (!(root && key === '@context')) stack.push({ value: child, root: false })
+    }
+  }
+  if (Array.isArray(credential.proof) && credential.proof.length !== 1) return 'Exactly one proof is supported'
+  if (credential.credentialStatus !== undefined) {
+    const entries = [].concat(credential.credentialStatus)
+    if (!entries.length || entries.length > MAX_STATUS_ENTRIES) return 'Unsupported number of status entries'
+    for (const entry of entries as any[]) {
+      if (entry?.type !== 'BitstringStatusListEntry' || !['revocation', 'suspension'].includes(entry.statusPurpose)
+        || typeof entry.statusListCredential !== 'string' || typeof entry.statusListIndex !== 'string'
+        || !/^(0|[1-9]\d{0,9})$/.test(entry.statusListIndex)) {
+        return 'Only BitstringStatusListEntry (revocation or suspension) status entries are supported'
+      }
+    }
+  }
+  return null
 }
 
 /** Verify a credential signed by another issuer. Never throws for a bad credential. */
@@ -157,6 +210,13 @@ export async function verifyExternalCredential(credential: any, options: Externa
   try {
     if (!credential || typeof credential !== 'object' || Array.isArray(credential)) {
       throw new Error('The credential must be a JSON object')
+    }
+    const bundled = new Set(await bundledContextUrls())
+    const extra = options.extraContexts || {}
+    const problem = strictProfileProblem(credential, url => bundled.has(url) || url in extra)
+    if (problem) {
+      const message = `Unsupported credential: ${problem}`
+      return { ...base, verified: false, checks: complete([{ check: 'format', result: 'error', message }]), error: message }
     }
     const { createVerifier, DataIntegrityCryptoService, FakeTimeService } = await import('@digitalcredentials/verifier-core')
     const documentLoader = await externalDocumentLoader({ ...options, remoteDocuments: statusListUrls(credential) })
@@ -173,6 +233,6 @@ export async function verifyExternalCredential(credential: any, options: Externa
     return { ...base, verified, checks, ...(verified ? {} : { error: failure?.message || 'The credential could not be verified' }) }
   } catch (error) {
     const message = `The credential could not be verified: ${(error as Error)?.message || 'unknown error'}`
-    return { ...base, verified: false, checks: [{ check: 'proof', result: 'error', message }], error: message }
+    return { ...base, verified: false, checks: complete([{ check: 'format', result: 'success' }, { check: 'proof', result: 'error', message }]), error: message }
   }
 }

@@ -3,7 +3,11 @@ import { achievementClaims, subjectClaims, issuerProfile } from '../../../utils/
  * Open Badges service
  */
 
-import { resolveDidWeb } from '../../../utils/did-web';
+import { didWebDocumentUrl, resolveDidWeb } from '../../../utils/did-web';
+
+const sameOrigin = (a: string, b: string): boolean => {
+  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
+};
 import { documentMismatches } from '../../../utils/signed-content'
 import { createRecipientIdentity } from '../../../utils/recipient-identity'
 import { issuerDid, issuerDidDocument } from '../../../utils/issuer-did'
@@ -223,10 +227,17 @@ export default ({ strapi }) => ({
         return { valid: false, message: 'Proof is missing verificationMethod' };
       }
 
+      // The key must be the claimed issuer's: a valid JWS made with anyone
+      // else's key says nothing about this issuer.
+      const baseUrl = strapi.config.get('server.url') || 'http://localhost:1337';
+      if (!this.jwsMethodBelongsToIssuer(credential, String(verificationMethod), baseUrl)) {
+        return { valid: false, message: 'The verification method does not belong to the credential issuer' };
+      }
+
       // 1. If the verificationMethod points at our own issuer (via URL),
       //    look up the key from our local issuer-keys service.
-      const baseUrl = strapi.config.get('server.url') || 'http://localhost:1337';
-      const localProfileMatch = String(verificationMethod).match(/\/api\/profiles\/(\d+)\/keys/);
+      const localProfileMatch = sameOrigin(String(verificationMethod), baseUrl)
+        && String(verificationMethod).match(/\/api\/profiles\/(\d+)\/keys/);
       if (localProfileMatch) {
         const profileId = parseInt(localProfileMatch[1], 10);
         const keyId = String(verificationMethod).match(/\/keys\/(\d+)$/)?.[1];
@@ -310,6 +321,28 @@ export default ({ strapi }) => ({
       console.error('Error verifying external proof:', error);
       return { valid: false, message: `Error verifying proof: ${error.message}` };
     }
+  },
+
+  /**
+   * Legacy JWS proofs name their key by URL or DID URL. Accept it only when
+   * it is under the issuer's own identifier: the same DID, the same HTTPS
+   * origin (or the did:web host), or, for this instance's legacy profile
+   * keys, the profile that the issuer URL names.
+   */
+  jwsMethodBelongsToIssuer(credential, verificationMethod: string, baseUrl: string): boolean {
+    const issuer = credential?.issuer?.id || credential?.issuer;
+    if (typeof issuer !== 'string' || !verificationMethod) return false;
+    const local = verificationMethod.match(/^(.*)\/api\/profiles\/(\d+)\/keys(?:\/\d+)?$/);
+    if (local && sameOrigin(verificationMethod, baseUrl)) {
+      return issuer === `${new URL(baseUrl).origin}/api/profiles/${local[2]}/issuer`;
+    }
+    if (verificationMethod.startsWith('did:')) {
+      return verificationMethod.split('#', 1)[0] === issuer.split('#', 1)[0];
+    }
+    if (issuer.startsWith('did:web:')) {
+      try { return sameOrigin(verificationMethod, didWebDocumentUrl(issuer)); } catch { return false; }
+    }
+    return sameOrigin(verificationMethod, issuer);
   },
 
   /**
