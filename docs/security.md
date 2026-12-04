@@ -109,18 +109,21 @@ All of those reads go through `utils/external-verification/safe-fetch.ts`:
 - **Addresses are checked after DNS resolution**: every answer must be public
   unicast. Private, loopback, link-local (including the cloud metadata address
   `169.254.169.254`), CGNAT, multicast, reserved, unspecified, unique-local,
-  site-local, IPv4-mapped, NAT64 (including `64:ff9b:1::/48`), 6to4, Teredo
-  and documentation addresses are refused, whether written as a literal or
-  returned by DNS; IPv6 must be global unicast (`2000::/3`). The connection is
+  site-local, NAT64 (including `64:ff9b:1::/48`), 6to4, Teredo and
+  documentation addresses are refused, whether written as a literal or
+  returned by DNS; IPv6 must be global unicast (`2000::/3`), and an
+  IPv4-mapped address is judged as the IPv4 address it carries. The connection is
   **pinned to the address that was checked**, so a second DNS answer
   (rebinding) is never used.
 - **Redirects** are followed by hand, at most three, and every hop is checked
   the same way before it is requested.
 - **Limits:** 8 s for the whole request including DNS and redirects, 1 MiB
   body (also enforced while streaming; bodies that are not used are closed,
-  not drained), HTTP 200 and JSON only, at most 8 such requests in flight per
-  process and 6 remote reads per verified credential. Status lists must
-  inflate to at most 2 MiB.
+  not drained), HTTP 200 and JSON only. The deadline starts before waiting for
+  a free slot: at most 8 such requests run at once per process and 64 wait.
+  A verified credential may read at most 6 distinct remote documents. Status
+  lists must inflate to at most 2 MiB. (A DNS lookup that outlives the
+  deadline is abandoned, not cancelled: Node cannot cancel `dns.lookup`.)
 - **Closed list of JSON-LD contexts.** Contexts come only from the copies
   bundled with `@digitalcredentials/security-document-loader` (VC 1.1/2.0,
   Data Integrity, Multikey, DID, Ed25519 2020, Bitstring Status List, Open
@@ -135,7 +138,10 @@ All of those reads go through `utils/external-verification/safe-fetch.ts`:
 
 This covers `did:web` resolution (`utils/did-web.ts`), status lists
 (`utils/data-integrity.ts` and verifier-core), and the HTTPS verification
-methods of JWS proofs (`open-badge.ts`). Wallet DID resolution
+methods of JWS proofs (`open-badge.ts`, without redirects). For those legacy
+JWS proofs the key must sit under the issuer's own identifier (same DID, same
+HTTPS origin or `did:web` host, or for this instance the profile the issuer
+URL names); two issuers sharing one HTTPS origin cannot be told apart there. Wallet DID resolution
 (`utils/wallet-presentation.ts`) has its own equivalent filter. Webhook and
 chat-alert URLs are configured inside the instance, not taken from
 credentials, and are not covered by this filter.

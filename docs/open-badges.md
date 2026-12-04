@@ -158,10 +158,15 @@ hard-codes a document loader that downloads any context and cannot take
   inside the document, more than one proof, and status entries other than
   `BitstringStatusListEntry` with `statusPurpose` `revocation` or `suspension`
   (at most three).
-- **Status:** only the status list URLs the credential declares may be
-  fetched. The list must identify itself with that URL, be issued by the
-  credential's issuer, and inflate to at most 2 MiB. A declared status that
-  cannot be checked fails verification.
+- **Status:** only the `https` status list URLs the credential declares may
+  be fetched. The list must identify itself with that URL (`id`), be issued by
+  the credential's issuer, and inflate to at most 2 MiB. A declared status
+  that cannot be checked fails verification; `not_revoked` errors carry a
+  `reason` (`revoked`, `suspended`, `unavailable`, `issuer_mismatch`) and the
+  portal calls a credential revoked only for `revoked`.
+- **Known limits (deliberate):** status lists delegated to another issuer and
+  credentials with several proofs (proof sets) are refused; property names
+  must be terms of the closed contexts (no full or compact IRIs as keys).
 - **Not fetched at all:** JSON-LD contexts outside the bundled set (an unknown
   context fails verification), JSON schemas and issuer registries named by the
   credential.
