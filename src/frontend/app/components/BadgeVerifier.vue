@@ -30,7 +30,7 @@ const resultReason = computed(() => {
     || checks.find(check => check.result === 'warning' && check.message)
   return failed?.message || error.value
 })
-const checkLabel = (check) => {
+function checkLabel(check) {
   const label = t(`verifier.checks.${check}`)
   return label === `verifier.checks.${check}` ? check : label
 }
@@ -373,7 +373,9 @@ function handleShare() {
 
           <!-- What was checked, and why a check failed -->
           <div v-if="verificationChecks?.length" class="mt-4">
-            <h4 class="text-sm font-medium text-text-primary">{{ t('verifier.checksTitle') }}</h4>
+            <h4 class="text-sm font-medium text-text-primary">
+              {{ t('verifier.checksTitle') }}
+            </h4>
             <ul class="mt-2 space-y-1 text-sm" data-testid="verification-checks">
               <li v-for="item in verificationChecks" :key="item.check" class="flex items-start gap-2">
                 <span class="w-4 h-4 mt-0.5 shrink-0" :class="checkIcon[item.result] || checkIcon.skipped" aria-hidden="true" />
