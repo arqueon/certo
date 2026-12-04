@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { clearExternalDocumentCache, externalDocumentLoader } from '../external-verification/document-loader'
+import { gzipSync } from 'node:zlib'
+import { assertStatusList, clearExternalDocumentCache, externalDocumentLoader, MAX_REMOTE_READS } from '../external-verification/document-loader'
 import { verifyExternalCredential, isEcdsaSdBaseProof } from '../external-verification/verify'
 import { issuerDidDocument } from '../issuer-did'
 import { fixture } from '../../api/credential/services/__tests__/interop-fixture'
 import openBadge from '../../api/credential/services/open-badge'
+import verification from '../../api/credential/services/verification'
 
 const vector = (name: string) => JSON.parse(readFileSync(join(__dirname, 'fixtures', 'ecdsa-sd-2023', name), 'utf8'))
 const W3C_CONTEXTS = { 'https://w3id.org/citizenship/v4rc1': vector('citizenship-v4rc1-context.json') }
@@ -224,10 +226,103 @@ describe('portal endpoints use the external path only for other issuers', () => 
     const fetcher = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Network forbidden'))
     try {
       for (const verificationMethod of ['http://169.254.169.254/latest/meta-data/iam', 'https://10.0.0.8/keys/1', 'https://localhost/keys/1']) {
-        const result = await service.verifyExternalProof({ proof: { type: 'Ed25519Signature2020', jws: 'a.b.c', verificationMethod } })
+        const issuer = `${new URL(verificationMethod).origin}/issuer`
+        const result = await service.verifyExternalProof({ issuer, proof: { type: 'Ed25519Signature2020', jws: 'a.b.c', verificationMethod } })
         expect(result.valid).toBe(false)
       }
       expect(fetcher).not.toHaveBeenCalled()
     } finally { fetcher.mockRestore() }
+  })
+})
+
+describe('strict profile: what is checked is what was signed', () => {
+  // Same RDF, different JSON: the signature would still verify, while the
+  // JSON-reading checks would miss the status or the expiry.
+  test.each([
+    ['a status type written as an array', (vc: any) => {
+      vc.credentialStatus = { id: 'https://status.example.net/1#3', type: ['BitstringStatusListEntry'],
+        statusPurpose: 'revocation', statusListIndex: '3', statusListCredential: 'https://status.example.net/1' }
+    }],
+    ['an inline context aliasing validUntil', (vc: any) => {
+      vc['@context'] = [...vc['@context'], { expires: 'https://www.w3.org/2018/credentials#validUntil' }]
+    }],
+    ['a JSON-LD keyword inside the document', (vc: any) => { vc.credentialSubject['@type'] = 'AchievementSubject' }],
+    ['a nested context', (vc: any) => { vc.credentialSubject['@context'] = { x: 'https://example.net/x' } }],
+    ['an unsupported status type', (vc: any) => {
+      vc.credentialStatus = { type: 'StatusList2021Entry', statusPurpose: 'revocation', statusListIndex: '1',
+        statusListCredential: 'https://status.example.net/1' }
+    }],
+    ['two proofs', (vc: any) => { vc.proof = [vc.proof, vc.proof] }],
+  ])('refuses %s before verifying', async (_label, change) => {
+    const credential = vector('ob3-did-key-disclosed.json')
+    change(credential)
+    const result = await verifyExternalCredential(credential, { fetchJson: offline })
+    expect(result.verified).toBe(false)
+    expect(check(result, 'format').result).toBe('error')
+    expect(result.checks.map((entry: any) => entry.check)).toEqual(['format', 'proof', 'issuer', 'valid_from', 'expiration', 'not_revoked'])
+    expect(offline).not.toHaveBeenCalled()
+  })
+
+  test('status lists: identifier must match and decompression is bounded', () => {
+    const list = (encodedList: string, id = 'https://status.example.net/1') => ({ id, credentialSubject: { encodedList } })
+    const small = `u${gzipSync(Buffer.alloc(16 * 1024)).toString('base64url')}`
+    expect(() => assertStatusList('https://status.example.net/1', list(small))).not.toThrow()
+    expect(() => assertStatusList('https://status.example.net/1', list(small, 'https://status.example.net/2'))).toThrow('identify')
+    // ~1 KB on the wire, 64 MiB once inflated.
+    const bomb = `u${gzipSync(Buffer.alloc(64 * 1024 * 1024)).toString('base64url')}`
+    expect(bomb.length).toBeLessThan(200 * 1024)
+    expect(() => assertStatusList('https://status.example.net/1', list(bomb))).toThrow('acceptable size')
+  })
+
+  test('one verification can trigger only a bounded number of remote reads', async () => {
+    const fetchJson = jest.fn(async (url: string) => ({ id: `did:web:${new URL(url).hostname}` }))
+    const loader = await externalDocumentLoader({ fetchJson })
+    for (let i = 0; i < MAX_REMOTE_READS; i++) await loader(`did:web:host${i}.example.net`)
+    await expect(loader('did:web:one-more.example.net')).rejects.toThrow('Too many remote documents')
+    expect(fetchJson).toHaveBeenCalledTimes(MAX_REMOTE_READS)
+  })
+})
+
+describe('legacy JWS: the key must be the issuer\'s', () => {
+  test.each([
+    ['an HTTPS key on another origin', 'https://issuer.example.com/issuer', 'https://keys.attacker.example/k'],
+    ['a DID key of another DID', 'did:web:issuer.example.com', 'did:web:attacker.example#key-1'],
+    ['a local profile key claimed by an outside issuer', 'https://issuer.example.com/issuer', 'https://portal.example/api/profiles/1/keys/2'],
+    ['another local profile\'s key', 'https://portal.example/api/profiles/2/issuer', 'https://portal.example/api/profiles/1/keys/2'],
+  ])('rejects %s without fetching it', async (_label, issuer, verificationMethod) => {
+    const strapi: any = { config: { get: () => 'https://portal.example' }, db: { query: () => ({ findOne: jest.fn() }) } }
+    const service = openBadge({ strapi })
+    const fetcher = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Network forbidden'))
+    try {
+      const result = await service.verifyExternalProof({ issuer, proof: { type: 'Ed25519Signature2020', jws: 'a.b.c', verificationMethod } })
+      expect(result).toEqual({ valid: false, message: 'The verification method does not belong to the credential issuer' })
+      expect(fetcher).not.toHaveBeenCalled()
+    } finally { fetcher.mockRestore() }
+  })
+})
+
+describe('stored (imported) credentials of other issuers', () => {
+  function stored(vc: any) {
+    return { id: 7, credentialId: vc.id, name: vc.name, description: vc.description,
+      issuanceDate: vc.validFrom, expirationDate: vc.validUntil, revoked: false,
+      signedCredential: vc, proof: [vc.proof], issuer: { id: 9 } }
+  }
+  beforeEach(() => {
+    ;(global as any).strapi = { config: { get: () => 'https://portal.example' },
+      service: () => ({ serializeCredential: async () => ({}) }) }
+  })
+
+  test('are verified once by verifier-core and keep its checks', async () => {
+    const result = await verification.processCredentialResult(stored(vector('ob3-did-key-disclosed.json')) as any)
+    expect(result.verified).toBe(true)
+    expect(result.checks.map((entry: any) => entry.check)).toEqual(['format', 'proof', 'issuer', 'valid_from', 'expiration', 'not_revoked'])
+  })
+
+  test('a stored row that no longer matches the signed document fails', async () => {
+    const record: any = stored(vector('ob3-did-key-disclosed.json'))
+    record.name = 'Edited after import'
+    const result = await verification.processCredentialResult(record)
+    expect(result.verified).toBe(false)
+    expect(check(result, 'proof').message).toMatch(/does not match/)
   })
 })

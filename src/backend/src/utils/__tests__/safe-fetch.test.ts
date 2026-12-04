@@ -65,7 +65,8 @@ describe('SSRF filter for external verification', () => {
     expect(assertSafeUrl('https://issuer.example.com/.well-known/did.json').hostname).toBe('issuer.example.com')
     expect(isPublicAddress(PUBLIC)).toBe(true)
     expect(isPublicAddress('2001:4860:4860::8888')).toBe(true)
-    for (const address of ['10.0.0.1', '172.16.0.1', '192.168.1.1', '100.64.0.1', '169.254.169.254', '0.0.0.0', '::1', 'fe80::1']) {
+    for (const address of ['10.0.0.1', '172.16.0.1', '192.168.1.1', '100.64.0.1', '169.254.169.254', '0.0.0.0', '::1', 'fe80::1',
+      'fec0::1', '64:ff9b:1::a00:1', '2001:db8::1', '2001::1', '2002:a00:1::1', '::ffff:192.168.0.1']) {
       expect(isPublicAddress(address)).toBe(false)
     }
   })
@@ -130,6 +131,14 @@ describe('SSRF filter for external verification', () => {
     })
     expect(await safeFetchJson('https://issuer.example.com/a', { lookup: publicDns, request }))
       .toEqual({ url: 'https://cdn.example.net/b', body: { ok: true } })
+  })
+
+  test('a resolver that never answers is cut by the deadline', async () => {
+    const { request, calls } = fakeRequest({})
+    const lookup = () => new Promise<never>(() => {})
+    await expect(safeFetchJson('https://issuer.example.com/did.json', { lookup, request, timeoutMs: 30 }))
+      .rejects.toMatchObject({ code: 'timeout' })
+    expect(calls).toHaveLength(0)
   })
 
   test('size, time, status and content limits', async () => {
