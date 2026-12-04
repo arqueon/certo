@@ -20,6 +20,12 @@ Todo lo que haya en la carpeta es **público**. Solo se entregan estas extension
 que salgan de la carpeta. Los nombres solo admiten letras sin acentos, cifras,
 `.`, `_` y `-`.
 
+La carpeta es de confianza: la administra quien opera la instancia. Hace falta el
+servidor de Node (preset `node-server`, el del `Dockerfile`). En Netlify la función
+no ve carpetas de la máquina de compilación, y una exportación estática
+(`nuxt generate`) no incluye los iconos ni el manifiesto, tampoco los neutros: en
+ambos casos sirve `/marca/*` y esos archivos desde el alojamiento.
+
 Quien prefiera servir `/marca/*` y los iconos desde el proxy inverso puede hacerlo;
 entonces no necesita `NUXT_BRAND_DIR`.
 

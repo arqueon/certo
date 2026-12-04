@@ -14,7 +14,14 @@ export default defineEventHandler(async (event) => {
   if (!isRoot && !path.startsWith('/marca/')) {
     return
   }
-  const name = isRoot ? path.slice(1) : path.slice('/marca/'.length)
+  let name = path.slice(isRoot ? 1 : '/marca/'.length)
+  try {
+    // findBrandFile valida el nombre ya decodificado.
+    name = decodeURIComponent(name)
+  }
+  catch {
+    throw createError({ statusCode: 404, statusMessage: 'Not Found' })
+  }
   const dir = String(useRuntimeConfig(event).brandDir || '')
   const file = await findBrandFile(dir, name)
 
@@ -24,6 +31,11 @@ export default defineEventHandler(async (event) => {
 
   setResponseHeader(event, 'X-Content-Type-Options', 'nosniff')
   setResponseHeader(event, 'Content-Type', file?.type || brandContentType(name))
+  // Un SVG abierto directamente es un documento en el origen del portal: sin
+  // guiones ni acceso a ese origen. En <img> no cambia nada.
+  if (name.toLowerCase().endsWith('.svg')) {
+    setResponseHeader(event, 'Content-Security-Policy', 'default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:; sandbox')
+  }
   // Se revalida siempre: la carpeta puede cambiar sin recompilar ni reiniciar.
   setResponseHeader(event, 'Cache-Control', 'public, max-age=0, must-revalidate')
 
@@ -34,7 +46,8 @@ export default defineEventHandler(async (event) => {
   const etag = `W/"${file.size.toString(16)}-${file.modified.getTime().toString(16)}"`
   setResponseHeader(event, 'ETag', etag)
   setResponseHeader(event, 'Last-Modified', file.modified.toUTCString())
-  if (getRequestHeader(event, 'if-none-match') === etag) {
+  const known = (getRequestHeader(event, 'if-none-match') || '').split(',').map(value => value.trim())
+  if (known.includes(etag) || known.includes('*')) {
     setResponseStatus(event, 304)
     return ''
   }

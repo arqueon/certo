@@ -34,7 +34,7 @@ const active = (href: string) => route.path === href || route.path.startsWith(`$
   color: #c3cfe2; font-size: var(--mc-t-xs); font-weight: 600; text-decoration: none;
 }
 .mc-nav-inferior__icono { position: relative; font-size: 1.3rem; line-height: 1; }
-.mc-insignia-aviso { position: absolute; top: -3px; right: -7px; width: 11px; height: 11px; border-radius: 50%; background: #f2bb63; box-shadow: 0 0 0 2px #202945; }
+.mc-insignia-aviso { position: absolute; top: -3px; right: -7px; width: 11px; height: 11px; border-radius: 50%; background: #f2bb63; box-shadow: 0 0 0 2px var(--mc-navy, #252b36); }
 .mc-nav-inferior a[aria-current='page'] { background: #fff; color: var(--mc-navy, #252b36); font-weight: 800; }
 @media (min-width: 1024px) { .mc-nav-inferior { display: none; } }
 </style>
