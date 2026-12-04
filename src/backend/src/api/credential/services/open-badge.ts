@@ -8,6 +8,7 @@ import { documentMismatches } from '../../../utils/signed-content'
 import { createRecipientIdentity } from '../../../utils/recipient-identity'
 import { issuerDid, issuerDidDocument } from '../../../utils/issuer-did'
 import { verifyDataIntegrity, verificationLoader, verifyCredentialStatus } from '../../../utils/data-integrity'
+import { isExternallyVerifiableProof, isLocalIssuerDid, safeFetchJson, verifyForeignCredential } from '../../../utils/external-verification'
 
 /**
  * The document being verified must say what was signed: a valid JWS over a
@@ -38,6 +39,22 @@ export default ({ strapi }) => ({
       
       // Check if the issuer is known
       const issuerIdentifier = credential.issuer.id || credential.issuer;
+
+      // Data Integrity and Ed25519Signature2020 credentials of other issuers:
+      // verifier-core, with the SSRF-safe loader (utils/external-verification).
+      // Local credentials and JWS proofs keep the checks below.
+      const firstProof = Array.isArray(credential.proof) ? credential.proof[0] : credential.proof;
+      if (isExternallyVerifiableProof(firstProof) && !isLocalIssuerDid(strapi, issuerIdentifier)) {
+        const external = await verifyForeignCredential(strapi, credential);
+        return {
+          verified: external.verified,
+          proof: external.proof,
+          checks: external.checks,
+          ...(external.error ? { error: external.error } : {}),
+          credential: this.credentialSummary(credential),
+        };
+      }
+
       let issuerVerified = false;
       
       // If the issuer is a string, it should be a URL or DID
@@ -80,18 +97,7 @@ export default ({ strapi }) => ({
           { check: 'valid_from', result: notYetValid ? 'error' : 'success' },
           { check: 'expiration', result: !expired ? 'success' : 'error', message: expired ? 'Credential has expired' : null }
         ],
-        credential: {
-          id: credential.id,
-          type: credential.type,
-          name: credential.name || 'Unnamed credential',
-          description: credential.description || '',
-          issuer: typeof credential.issuer === 'string' ? { id: credential.issuer } : credential.issuer,
-          credentialSubject: credential.credentialSubject,
-          issuanceDate: credential.validFrom || credential.issuanceDate,
-          validFrom: credential.validFrom || credential.issuanceDate,
-          expirationDate: credential.validUntil || credential.expirationDate,
-          validUntil: credential.validUntil || credential.expirationDate
-        }
+        credential: this.credentialSummary(credential)
       };
     } catch (error) {
       console.error('Error validating external credential:', error);
@@ -102,6 +108,22 @@ export default ({ strapi }) => ({
     }
   },
   
+  /** What the verifier shows of a submitted credential. */
+  credentialSummary(credential) {
+    return {
+      id: credential.id,
+      type: credential.type,
+      name: credential.name || 'Unnamed credential',
+      description: credential.description || '',
+      issuer: typeof credential.issuer === 'string' ? { id: credential.issuer } : credential.issuer,
+      credentialSubject: credential.credentialSubject,
+      issuanceDate: credential.validFrom || credential.issuanceDate,
+      validFrom: credential.validFrom || credential.issuanceDate,
+      expirationDate: credential.validUntil || credential.expirationDate,
+      validUntil: credential.validUntil || credential.expirationDate
+    };
+  },
+
   /**
    * Validate the format of a credential
    */
@@ -233,17 +255,13 @@ export default ({ strapi }) => ({
 
       // 2. If the verificationMethod is a remote HTTPS URL, fetch the key
       //    document from the issuer and extract a public key JWK to verify.
+      //    The URL is the credential's choice: only public HTTPS servers.
       if (String(verificationMethod).startsWith('https://') ||
           String(verificationMethod).startsWith('http://')) {
         try {
-          const response = await fetch(verificationMethod, {
-            headers: { Accept: 'application/json, application/ld+json' },
-            signal: AbortSignal.timeout(10000),
+          const { body: keyDocument } = await safeFetchJson(String(verificationMethod), {
+            accept: 'application/json, application/ld+json',
           });
-          if (!response.ok) {
-            return { valid: false, message: `Failed to fetch verification method (HTTP ${response.status})` };
-          }
-          const keyDocument = await response.json();
           const candidates = await this.extractPublicKeysFromDocument(keyDocument);
           if (candidates.length === 0) {
             return { valid: false, message: 'No public keys found in verification method document' };
@@ -631,7 +649,7 @@ export default ({ strapi }) => ({
    */
   async importCredential(vcData) {
     try {
-      if ((vcData.issuer?.id || vcData.issuer) === issuerDid(strapi)) {
+      if (isLocalIssuerDid(strapi, vcData.issuer?.id || vcData.issuer)) {
         throw new Error('Credentials from a local issuer cannot be imported');
       }
       // Validate that this is an Open Badge Credential

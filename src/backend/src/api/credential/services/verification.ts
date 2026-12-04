@@ -5,7 +5,7 @@
 import { errors } from '@strapi/utils';
 import { credentialsVerifiedTotal } from '../../../monitoring/metrics';
 import { storedCredentialMismatches } from '../../../utils/signed-content';
-import { verificationLoader, verifyDataIntegrity } from '../../../utils/data-integrity';
+import { verifySignedDocument } from '../../../utils/external-verification';
 import { issuerDid } from '../../../utils/issuer-did';
 const { ApplicationError } = errors;
 
@@ -235,7 +235,9 @@ export default {
       if (proof.type === 'DataIntegrityProof') {
         const document = credential.signedCredential;
         if (!document) return { valid: false, message: 'Signed Data Integrity document is missing' };
-        const result = await verifyDataIntegrity(document, await verificationLoader(strapi, document));
+        // Local issuers: eddsa-rdfc-2022 as before. Imported credentials of
+        // other issuers: verifier-core (ecdsa-sd-2023 derived proofs included).
+        const result = await verifySignedDocument(strapi, document);
         if (!result.valid) return result;
         // A root DID can contain multiple institutional profiles. The local
         // row must still belong to the profile that actually signed it.
