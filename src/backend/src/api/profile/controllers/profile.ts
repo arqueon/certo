@@ -4,6 +4,7 @@
 
 import { factories } from '@strapi/strapi'
 import { errors } from '@strapi/utils'
+import { hasPublicKey, publicIssuerProfile, publicJwk } from '../../../utils/public-profile'
 const { ApplicationError } = errors
 
 // Define interface for profile
@@ -350,7 +351,7 @@ export default factories.createCoreController('api::profile.profile', ({ strapi 
         id: key.id,
         type: key.type || 'Ed25519VerificationKey2020',
         controller: profile.did || `did:web:${ctx.request.header.host}:profiles:${id}`,
-        publicKeyJwk: key.publicKeyJwk
+        publicKeyJwk: publicJwk(key.publicKeyJwk)
       }))
 
       return keys[0];
@@ -391,7 +392,7 @@ export default factories.createCoreController('api::profile.profile', ({ strapi 
         id: record.id,
         type: 'Ed25519VerificationKey2020',
         controller: profile?.did || `${baseUrl}/api/profiles/${id}/issuer`,
-        publicKeyJwk: record.publicKeyJwk,
+        publicKeyJwk: publicJwk(record.publicKeyJwk),
         status: record.status,
       }
     } catch (err) {
@@ -417,6 +418,13 @@ export default factories.createCoreController('api::profile.profile', ({ strapi 
     const owns = await multiTenancy.userOwnsProfile(ctx.state.user.id, parseInt(id, 10))
     if (!owns) {
       return ctx.forbidden('You do not own this issuer profile')
+    }
+
+    // Ownerless profiles are open to any session (legacy rule). Giving an
+    // ownerless holder a key would publish their name at /profiles/:id/issuer.
+    const target: any = await strapi.entityService.findOne('api::profile.profile', id, { populate: ['owner'] })
+    if (target?.profileType === 'Recipient' && !target.owner) {
+      return ctx.forbidden('A holder profile has no signing key')
     }
 
     try {
@@ -457,7 +465,7 @@ export default factories.createCoreController('api::profile.profile', ({ strapi 
       const keys = (profile.publicKey || [])
         .filter(key => key.publicKeyJwk)
         .map(key => ({
-          ...key.publicKeyJwk,
+          ...publicJwk(key.publicKeyJwk),
           kid: key.id || `${profile.id}-${key.type}`,
           use: 'sig',
           alg: key.type === 'Ed25519VerificationKey2020' ? 'EdDSA' : 'ES256K'
@@ -527,13 +535,25 @@ export default factories.createCoreController('api::profile.profile', ({ strapi 
     }
   },
 
+  /** Unauthenticated: never return the row itself (it carries the email). */
   async getIssuer(ctx) {
     const { id } = ctx.params
     const profile = await strapi.entityService.findOne('api::profile.profile', id, {
       status: 'published',
-      populate: ['publicKey']
-    }) as ProfileWithPublicKeys
+      populate: ['publicKey', 'image']
+    })
 
-    return profile
+    // Holder profiles carry a person's name: they are public only if they
+    // have ever signed, so that historical issuer URLs keep resolving. The
+    // key table is the record; profile.publicKey is a copy that can lag.
+    const isIssuer = profile && ((profile as any).profileType !== 'Recipient'
+      || hasPublicKey(profile)
+      || await strapi.db.query('api::issuer-key.issuer-key').count({ where: { profile: id } }) > 0)
+
+    if (!isIssuer) {
+      return ctx.notFound('Issuer not found')
+    }
+
+    return publicIssuerProfile(profile)
   },
-})) 
+}))
