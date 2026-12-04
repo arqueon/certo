@@ -151,9 +151,17 @@ hard-codes a document loader that downloads any context and cannot take
   locally; `did:web` fetched through the SSRF filter. The credential's issuer
   must be the controller of the signing key and list it under
   `assertionMethod`.
-- **Status:** `BitstringStatusListEntry` (revocation and suspension); only the
-  status list URLs the credential declares may be fetched. A list signed by
-  another issuer than the credential is a warning.
+- **Strict profile, checked before anything else.** The signature covers the
+  RDF graph while the checks read JSON properties, so anything that could let
+  the two disagree is refused: `@context` entries that are not URLs of the
+  closed list (inline or nested contexts), JSON-LD keywords (`@type`, `@id`…)
+  inside the document, more than one proof, and status entries other than
+  `BitstringStatusListEntry` with `statusPurpose` `revocation` or `suspension`
+  (at most three).
+- **Status:** only the status list URLs the credential declares may be
+  fetched. The list must identify itself with that URL, be issued by the
+  credential's issuer, and inflate to at most 2 MiB. A declared status that
+  cannot be checked fails verification.
 - **Not fetched at all:** JSON-LD contexts outside the bundled set (an unknown
   context fails verification), JSON schemas and issuer registries named by the
   credential.
