@@ -39,13 +39,15 @@ entonces no necesita `NUXT_BRAND_DIR`.
 | `NUXT_PUBLIC_BRAND_ORGANIZATION` | Organización sobre el título de la portada | no se muestra |
 | `NUXT_PUBLIC_BRAND_LOGO_URL`, `…_LOGO_INVERSE_URL`, `…_EMBLEM_URL` | Logotipos | logotipo de Certo |
 | `NUXT_PUBLIC_BRAND_PRIMARY_COLOR` | Color principal (`#rrggbb`) | verde de Certo |
+| `NUXT_PUBLIC_BRAND_PARENT_NAME`, `…_PARENT_LOGO_URL`, `…_PARENT_URL` | Línea «Un servicio de …» en el pie: nombre, logotipo (`/…` o `https:`; un SVG que ya cambie con `prefers-color-scheme`) y enlace | no se muestra |
 | `NUXT_PUBLIC_SKILLS_FRAMEWORK` | `targetFramework` con el que la instancia emite sus habilidades | `Habilidades` |
 | `NUXT_PUBLIC_SKILLS_FRAMEWORKS_LEGACY` | Nombres anteriores, separados por comas, que se siguen leyendo | ninguno |
 | `NUXT_PUBLIC_EXTERNAL_FONTS` | `false` evita cargar fuentes de terceros | `true` |
 
 El nombre de la cartera y la marca de los correos tienen sus propias variables
 (`NUXT_PUBLIC_WALLET_APP_NAME`; en el backend, `WALLET_APP_NAME`,
-`EMAIL_BRAND_NAME`, `EMAIL_SUPPORT_ADDRESS`).
+`EMAIL_BRAND_NAME`, `EMAIL_SUPPORT_ADDRESS`, `EMAIL_BRAND_COLOR`,
+`EMAIL_LINKEDIN_ORG_ID` y `EMAIL_LOCALE`, `es` o `en`).
 
 Un alignment con `targetType: "ceasn:Competency"` se lee como habilidad con
 cualquier nombre de marco (salvo «Resultados de aprendizaje»). Los nombres
