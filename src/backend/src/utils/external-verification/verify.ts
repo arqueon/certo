@@ -17,7 +17,12 @@ import { bundledContextUrls, externalDocumentLoader, type ExternalLoaderOptions 
 
 export type CheckId = 'format' | 'proof' | 'issuer' | 'valid_from' | 'expiration' | 'not_revoked'
 export type CheckResult = 'success' | 'error' | 'warning' | 'skipped'
-export interface VerificationCheck { check: CheckId; result: CheckResult; message?: string }
+export type StatusReason = 'revoked' | 'suspended' | 'unavailable' | 'issuer_mismatch'
+export interface VerificationCheck {
+  check: CheckId; result: CheckResult; message?: string
+  /** not_revoked errors only: why, in a form a UI can rely on. */
+  reason?: StatusReason
+}
 
 export interface ExternalVerification {
   verified: boolean
@@ -132,19 +137,23 @@ function fold(credential: any, core: any): VerificationCheck[] {
     const listIssuer = byId.get('cryptographic.status.list-issuer')
     // A list signed by someone else could clear a revoked bit: not accepted.
     checks.push(listIssuer?.outcome?.status === 'failure'
-      ? { check: 'not_revoked', result: 'error', message: 'The status list is not issued by the credential issuer' }
+      ? { check: 'not_revoked', result: 'error', reason: 'issuer_mismatch', message: 'The status list is not issued by the credential issuer' }
       : { check: 'not_revoked', result: 'success' })
   } else if (revocation?.outcome?.status === 'failure') {
     const types = typesOf(revocation)
-    const message = types.some(type => type.endsWith('#CREDENTIAL_REVOKED')) ? 'The issuer has revoked the credential'
-      : types.some(type => type.endsWith('#CREDENTIAL_SUSPENDED')) ? 'The issuer has suspended the credential'
-        : `The status list could not be checked: ${problemsOf(revocation) || 'unknown error'}`
-    checks.push({ check: 'not_revoked', result: 'error', message })
+    if (types.some(type => type.endsWith('#CREDENTIAL_REVOKED'))) {
+      checks.push({ check: 'not_revoked', result: 'error', reason: 'revoked', message: 'The issuer has revoked the credential' })
+    } else if (types.some(type => type.endsWith('#CREDENTIAL_SUSPENDED'))) {
+      checks.push({ check: 'not_revoked', result: 'error', reason: 'suspended', message: 'The issuer has suspended the credential' })
+    } else {
+      checks.push({ check: 'not_revoked', result: 'error', reason: 'unavailable',
+        message: `The status list could not be checked: ${problemsOf(revocation) || 'unknown error'}` })
+    }
   } else if (credential?.credentialStatus === undefined) {
     checks.push({ check: 'not_revoked', result: 'skipped', message: 'The credential declares no revocation list' })
   } else if (status('cryptographic.proof.signature') === 'success') {
     // A declared status must give a definite answer.
-    checks.push({ check: 'not_revoked', result: 'error', message: 'The declared status could not be checked' })
+    checks.push({ check: 'not_revoked', result: 'error', reason: 'unavailable', message: 'The declared status could not be checked' })
   } else {
     checks.push({ check: 'not_revoked', result: 'skipped', message: 'Not checked without a valid signature' })
   }
@@ -182,6 +191,8 @@ export function strictProfileProblem(credential: any, knownContext: (url: string
     if (!value || typeof value !== 'object') continue
     for (const [key, child] of Object.entries(value)) {
       if (key.startsWith('@') && !(root && key === '@context')) return `JSON-LD keyword ${key} is not supported`
+      // Full or compact IRIs as keys would name a property the JSON checks do not read.
+      if (/[:/]/.test(key)) return `Property ${key} must be a term of the credential's contexts`
       if (!(root && key === '@context')) stack.push({ value: child, root: false })
     }
   }
@@ -191,7 +202,8 @@ export function strictProfileProblem(credential: any, knownContext: (url: string
     if (!entries.length || entries.length > MAX_STATUS_ENTRIES) return 'Unsupported number of status entries'
     for (const entry of entries as any[]) {
       if (entry?.type !== 'BitstringStatusListEntry' || !['revocation', 'suspension'].includes(entry.statusPurpose)
-        || typeof entry.statusListCredential !== 'string' || typeof entry.statusListIndex !== 'string'
+        || typeof entry.statusListCredential !== 'string' || !entry.statusListCredential.startsWith('https://')
+        || typeof entry.statusListIndex !== 'string'
         || !/^(0|[1-9]\d{0,9})$/.test(entry.statusListIndex)) {
         return 'Only BitstringStatusListEntry (revocation or suspension) status entries are supported'
       }

@@ -8,6 +8,14 @@ import { didWebDocumentUrl, resolveDidWeb } from '../../../utils/did-web';
 const sameOrigin = (a: string, b: string): boolean => {
   try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
 };
+
+/** This instance's legacy key URL (`<server.url>/api/profiles/<id>/keys[/<keyId>]`), base path included. */
+const localProfileKey = (verificationMethod: string, baseUrl: string) => {
+  const base = String(baseUrl).replace(/\/+$/, '');
+  if (!verificationMethod.startsWith(`${base}/`)) return null;
+  const match = verificationMethod.slice(base.length).match(/^\/api\/profiles\/(\d+)\/keys(?:\/(\d+))?$/);
+  return match ? { base, profileId: match[1], keyId: match[2] } : null;
+};
 import { documentMismatches } from '../../../utils/signed-content'
 import { createRecipientIdentity } from '../../../utils/recipient-identity'
 import { issuerDid, issuerDidDocument } from '../../../utils/issuer-did'
@@ -236,11 +244,10 @@ export default ({ strapi }) => ({
 
       // 1. If the verificationMethod points at our own issuer (via URL),
       //    look up the key from our local issuer-keys service.
-      const localProfileMatch = sameOrigin(String(verificationMethod), baseUrl)
-        && String(verificationMethod).match(/\/api\/profiles\/(\d+)\/keys/);
-      if (localProfileMatch) {
-        const profileId = parseInt(localProfileMatch[1], 10);
-        const keyId = String(verificationMethod).match(/\/keys\/(\d+)$/)?.[1];
+      const localKey = localProfileKey(String(verificationMethod), baseUrl);
+      if (localKey) {
+        const profileId = parseInt(localKey.profileId, 10);
+        const keyId = localKey.keyId;
         if (keyId && strapi.db) {
           const record = await strapi.db.query('api::issuer-key.issuer-key').findOne({
             where: { id: keyId, profile: profileId }, select: ['publicKeyJwk'],
@@ -270,8 +277,9 @@ export default ({ strapi }) => ({
       if (String(verificationMethod).startsWith('https://') ||
           String(verificationMethod).startsWith('http://')) {
         try {
+          // No redirects: the key must be served at the issuer's own origin.
           const { body: keyDocument } = await safeFetchJson(String(verificationMethod), {
-            accept: 'application/json, application/ld+json',
+            accept: 'application/json, application/ld+json', maxRedirects: 0,
           });
           const candidates = await this.extractPublicKeysFromDocument(keyDocument);
           if (candidates.length === 0) {
@@ -332,10 +340,8 @@ export default ({ strapi }) => ({
   jwsMethodBelongsToIssuer(credential, verificationMethod: string, baseUrl: string): boolean {
     const issuer = credential?.issuer?.id || credential?.issuer;
     if (typeof issuer !== 'string' || !verificationMethod) return false;
-    const local = verificationMethod.match(/^(.*)\/api\/profiles\/(\d+)\/keys(?:\/\d+)?$/);
-    if (local && sameOrigin(verificationMethod, baseUrl)) {
-      return issuer === `${new URL(baseUrl).origin}/api/profiles/${local[2]}/issuer`;
-    }
+    const local = localProfileKey(verificationMethod, baseUrl);
+    if (local) return issuer === `${local.base}/api/profiles/${local.profileId}/issuer`;
     if (verificationMethod.startsWith('did:')) {
       return verificationMethod.split('#', 1)[0] === issuer.split('#', 1)[0];
     }

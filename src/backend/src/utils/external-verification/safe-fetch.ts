@@ -173,10 +173,23 @@ function requestOnce(url: URL, pinned: ResolvedAddress, options: Required<Pick<S
 
 // Outbound verification requests in flight, process-wide.
 const MAX_CONCURRENT = 8
+const MAX_WAITING = 64
 let inFlight = 0
 const waiting: Array<() => void> = []
-async function withSlot<T>(task: () => Promise<T>): Promise<T> {
-  if (inFlight >= MAX_CONCURRENT) await new Promise<void>(resolve => waiting.push(resolve))
+async function withSlot<T>(url: string, signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+  if (inFlight >= MAX_CONCURRENT) {
+    if (waiting.length >= MAX_WAITING) throw new SafeFetchError('network', url, 'Too many verification requests in progress')
+    await new Promise<void>((resolve, reject) => {
+      const ready = () => { signal.removeEventListener('abort', give_up); resolve() }
+      const give_up = () => {
+        const index = waiting.indexOf(ready)
+        if (index >= 0) waiting.splice(index, 1)
+        reject(new SafeFetchError('timeout', url, 'The request timed out'))
+      }
+      waiting.push(ready)
+      signal.addEventListener('abort', give_up, { once: true })
+    })
+  }
   inFlight++
   try {
     return await task()
@@ -186,48 +199,48 @@ async function withSlot<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
-/** GET a JSON document from a public HTTPS server. Returns the parsed body and the final URL. */
+/** GET a JSON document from a public HTTPS server. Returns the parsed body and the final URL.
+ * The deadline starts now: time waiting for a free slot counts too. */
 export async function safeFetchJson(raw: string, options: SafeFetchOptions = {}): Promise<{ url: string; body: any }> {
   assertSafeUrl(raw)
-  return withSlot(() => fetchJsonNow(raw, options))
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? SAFE_FETCH_DEFAULTS.timeoutMs)
+  try {
+    return await withSlot(raw, controller.signal, () => fetchJsonNow(raw, options, controller))
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
-async function fetchJsonNow(raw: string, options: SafeFetchOptions): Promise<{ url: string; body: any }> {
+async function fetchJsonNow(raw: string, options: SafeFetchOptions, controller: AbortController): Promise<{ url: string; body: any }> {
   const maxBytes = options.maxBytes ?? SAFE_FETCH_DEFAULTS.maxBytes
-  const timeoutMs = options.timeoutMs ?? SAFE_FETCH_DEFAULTS.timeoutMs
   const maxRedirects = options.maxRedirects ?? SAFE_FETCH_DEFAULTS.maxRedirects
   const accept = options.accept ?? 'application/json, application/ld+json'
   const request = options.request ?? httpsRequest
   let url = assertSafeUrl(raw)
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    for (let hop = 0; ; hop++) {
-      const pinned = await resolvePublic(url, options.lookup, controller.signal)
-      let result: HopResult
-      try {
-        result = await requestOnce(url, pinned, { accept, maxBytes, request, signal: controller.signal })
-      } catch (error) {
-        if (error instanceof SafeFetchError) throw error
-        if (controller.signal.aborted) throw new SafeFetchError('timeout', url.href, 'The request timed out')
-        throw new SafeFetchError('network', url.href, 'The server could not be reached')
-      }
-      if (result.location !== undefined) {
-        if (hop >= maxRedirects) throw new SafeFetchError('redirects', url.href, 'Too many redirects')
-        // Every hop meets the same rules as the first one.
-        url = assertSafeUrl(new URL(result.location, url))
-        continue
-      }
-      if (result.status !== 200) {
-        throw new SafeFetchError('http_status', url.href, `The server answered HTTP ${result.status}`)
-      }
-      try {
-        return { url: url.href, body: JSON.parse(result.body!.toString('utf8')) }
-      } catch {
-        throw new SafeFetchError('not_json', url.href, 'The response is not JSON')
-      }
+  for (let hop = 0; ; hop++) {
+    const pinned = await resolvePublic(url, options.lookup, controller.signal)
+    let result: HopResult
+    try {
+      result = await requestOnce(url, pinned, { accept, maxBytes, request, signal: controller.signal })
+    } catch (error) {
+      if (error instanceof SafeFetchError) throw error
+      if (controller.signal.aborted) throw new SafeFetchError('timeout', url.href, 'The request timed out')
+      throw new SafeFetchError('network', url.href, 'The server could not be reached')
     }
-  } finally {
-    clearTimeout(timer)
+    if (result.location !== undefined) {
+      if (hop >= maxRedirects) throw new SafeFetchError('redirects', url.href, 'Too many redirects')
+      // Every hop meets the same rules as the first one.
+      url = assertSafeUrl(new URL(result.location, url))
+      continue
+    }
+    if (result.status !== 200) {
+      throw new SafeFetchError('http_status', url.href, `The server answered HTTP ${result.status}`)
+    }
+    try {
+      return { url: url.href, body: JSON.parse(result.body!.toString('utf8')) }
+    } catch {
+      throw new SafeFetchError('not_json', url.href, 'The response is not JSON')
+    }
   }
 }

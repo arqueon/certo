@@ -55,12 +55,19 @@ export function cachedFetchJson(fetchJson: JsonFetcher): JsonFetcher {
     evict(url)
     const entry = { expires: now + CACHE_TTL_MS, bytes: 0, value: fetchJson(url) }
     cache.set(url, entry)
+    // Count entries on admission (pending ones too) and bytes once resolved.
+    while (cache.size > CACHE_MAX_ENTRIES) evict(cache.keys().next().value)
     entry.value.then(value => {
       if (cache.get(url) !== entry) return
-      entry.bytes = JSON.stringify(value ?? null).length
+      try {
+        entry.bytes = Buffer.byteLength(JSON.stringify(value ?? null))
+      } catch {
+        evict(url)
+        return
+      }
       cachedBytes += entry.bytes
-      while (cache.size > CACHE_MAX_ENTRIES || cachedBytes > CACHE_MAX_BYTES) evict(cache.keys().next().value)
-    }, () => { if (cache.get(url) === entry) evict(url) })
+      while (cachedBytes > CACHE_MAX_BYTES && cache.size) evict(cache.keys().next().value)
+    }).catch(() => { if (cache.get(url) === entry) evict(url) })
     return entry.value.then(result => structuredClone(result))
   }
 }
@@ -70,18 +77,30 @@ export function clearExternalDocumentCache() {
   cachedBytes = 0
 }
 
-/** Remote documents may only use bundled contexts, as plain URLs. */
+/** Remote documents may only use bundled contexts, as plain URLs, wherever a
+ * context appears (DID documents repeat it on each verification method). */
 function assertClosedContexts(document: any, known: (url: string) => boolean, what: string) {
-  const contexts = [].concat(document?.['@context'] ?? [])
-  if (contexts.some(context => typeof context !== 'string' || !known(context))) {
-    throw new Error(`The ${what} uses a JSON-LD context outside the closed list`)
+  const stack: any[] = [document]
+  let nodes = 0
+  while (stack.length) {
+    const value = stack.pop()
+    if (++nodes > 20000) throw new Error(`The ${what} is too large`)
+    if (!value || typeof value !== 'object') continue
+    for (const [key, child] of Object.entries(value)) {
+      if (key === '@context') {
+        const contexts = [].concat(child ?? [])
+        if (contexts.some(context => typeof context !== 'string' || !known(context))) {
+          throw new Error(`The ${what} uses a JSON-LD context outside the closed list`)
+        }
+      } else stack.push(child)
+    }
   }
 }
 
 /** A status list must say it is the list at that URL, and must not inflate
  * beyond a sane size (the decompression happens later, inside the library). */
 export function assertStatusList(url: string, document: any) {
-  if (document?.id !== undefined && document.id !== url) throw new Error('The status list does not identify itself as the declared URL')
+  if (document?.id !== url) throw new Error('The status list does not identify itself as the declared URL')
   const encoded = document?.credentialSubject?.encodedList
   if (typeof encoded !== 'string' || encoded.length > 2 * 1024 * 1024) throw new Error('The status list has no usable encodedList')
   const base64url = encoded.startsWith('u') ? encoded.slice(1) : encoded
@@ -159,10 +178,15 @@ function didKeyDriver() {
 export async function externalDocumentLoader(options: ExternalLoaderOptions = {}) {
   const statics = await staticContexts()
   const cachedFetch = cachedFetchJson(options.fetchJson ?? defaultFetchJson)
-  let reads = 0
+  // The budget counts distinct documents: the same list or DID document
+  // read again during one verification costs nothing.
+  const seen = new Map<string, Promise<any>>()
   const fetchJson: JsonFetcher = url => {
-    if (++reads > MAX_REMOTE_READS) return Promise.reject(new Error('Too many remote documents for one credential'))
-    return cachedFetch(url)
+    if (!seen.has(url)) {
+      if (seen.size >= MAX_REMOTE_READS) return Promise.reject(new Error('Too many remote documents for one credential'))
+      seen.set(url, cachedFetch(url))
+    }
+    return seen.get(url)!.then(value => structuredClone(value))
   }
   const remote = new Set(options.remoteDocuments || [])
   const extra = new Map(Object.entries(options.extraContexts || {}))
