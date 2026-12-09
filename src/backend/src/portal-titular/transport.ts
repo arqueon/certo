@@ -6,19 +6,31 @@ import type { Actor } from './session'
 import { digest, fail, httpsUrl, random, PortalError } from './session'
 
 export interface PortalRequest { method: string; target: string; action: Action; body: string; actor: Actor; ip: string; idempotencyKey?: string }
+/**
+ * Prefijo neutro de las cabeceras firmadas (decisión 0011: sin marca en el
+ * núcleo). El prefijo anterior, X-UDG-Portal-*, se manda además como alias de
+ * transición mientras PORTAL_TITULAR_LEGACY_HEADERS no sea 'false', para que una
+ * consola que aún no lea X-Certo-Portal-* siga verificando. La base firmada no
+ * incluye los nombres de cabecera, así que la misma firma vale para los dos.
+ */
+export const HEADER_PREFIX = 'X-Certo-Portal-'
+export const LEGACY_HEADER_PREFIX = 'X-UDG-Portal-'
+export function legacyHeadersEnabled() { return process.env.PORTAL_TITULAR_LEGACY_HEADERS !== 'false' }
 /** Byte-exact realization of the README envelope; see docs/portal-titular.md. */
 export function sign(request: PortalRequest, key: string, timestamp = String(Date.now()), nonce = random()) {
   // Construct afresh, never spread a browser-supplied object or roles.
   const { sub, email, email_verified, name } = request.actor
   const actor = Buffer.from(JSON.stringify({ sub, email, email_verified, name }), 'utf8').toString('base64url')
   const base = JSON.stringify(['1', 'portal-titular', request.method, request.target, digest(request.body), timestamp, nonce, actor, request.ip, request.idempotencyKey || ''])
-  return {
-    'X-UDG-Portal-Version': '1', 'X-UDG-Portal-Client': 'portal-titular',
-    'X-UDG-Portal-Timestamp': timestamp, 'X-UDG-Portal-Nonce': nonce,
-    'X-UDG-Portal-Actor': actor, 'X-UDG-Portal-IP': request.ip,
-    ...(request.idempotencyKey ? { 'Idempotency-Key': request.idempotencyKey } : {}),
-    'X-UDG-Portal-Signature': createHmac('sha256', key).update(base, 'utf8').digest('hex'),
+  const fields: Record<string, string> = {
+    Version: '1', Client: 'portal-titular', Timestamp: timestamp, Nonce: nonce, Actor: actor, IP: request.ip,
+    Signature: createHmac('sha256', key).update(base, 'utf8').digest('hex'),
   }
+  const prefixes = legacyHeadersEnabled() ? [HEADER_PREFIX, LEGACY_HEADER_PREFIX] : [HEADER_PREFIX]
+  const headers: Record<string, string> = {}
+  for (const prefix of prefixes) for (const [name, value] of Object.entries(fields)) headers[prefix + name] = value
+  if (request.idempotencyKey) headers['Idempotency-Key'] = request.idempotencyKey
+  return headers
 }
 const errors: Record<number, string> = {
   400: 'Revisa los campos y las indicaciones de la solicitud. Para presentar, tu correo debe estar verificado.',

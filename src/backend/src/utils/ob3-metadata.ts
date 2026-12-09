@@ -67,6 +67,15 @@ export function normalizeCriteria(value: unknown, path = 'achievement.criteria')
   }
   return out
 }
+// Marcos cuyo nivel se infiere como ext:QualificationLevel cuando el emisor no
+// manda targetType. El núcleo solo conoce el MNC (estándar nacional, no marca);
+// los marcos propios de una instancia se nombran por despliegue en
+// ISSUER_QUALIFICATION_FRAMEWORKS (lista separada por «;») o, mejor, llegan con
+// targetType explícito desde la consola (decisión 0011: sin marca en el núcleo).
+function qualificationFrameworks(): string[] {
+  const extra = (process.env.ISSUER_QUALIFICATION_FRAMEWORKS || '').split(';').map(s => s.trim()).filter(Boolean)
+  return ['Marco Nacional de Cualificaciones (SEP)', ...extra]
+}
 const alignmentTypes = ['ceasn:Competency', 'ceterms:Credential', 'CFItem', 'CFRubric', 'CFRubricCriterion', 'CFRubricCriterionLevel', 'CTDL']
 export function normalizeAchievementMetadata(value: unknown): ObjectValue | undefined {
   if (value === undefined) return undefined
@@ -87,7 +96,7 @@ export function normalizeAchievementMetadata(value: unknown): ObjectValue | unde
       result.targetType = text(a.targetType, `${path}.targetType`, 100)
       if (!alignmentTypes.includes(result.targetType) && !/^ext:[a-zA-Z0-9._-]+$/.test(result.targetType)) fail(`${path}.targetType`, 'no pertenece a AlignmentTargetType')
     } else if (a.targetFramework === 'Resultados de aprendizaje') result.targetType = 'ceasn:Competency'
-    else if (['Marco Nacional de Cualificaciones (SEP)', 'Marco institucional CGAI'].includes(a.targetFramework)) result.targetType = 'ext:QualificationLevel'
+    else if (qualificationFrameworks().includes(a.targetFramework)) result.targetType = 'ext:QualificationLevel'
     return result
   })
   return out
@@ -131,8 +140,11 @@ export function subjectClaims(metadata: ObjectValue | undefined) {
 }
 export function issuerProfile(strapi: any, did: string) {
   const base = (process.env.PUBLIC_URL || strapi.config.get('server.url') || '').replace(/\/$/, '')
-  const address = text(process.env.ISSUER_PROFILE_ADDRESS || 'Jalisco, MX', 'ISSUER_PROFILE_ADDRESS', 200).split(',').map(s => s.trim())
-  if (address.length !== 2 || !address[0] || !/^[A-Z]{2}$/.test(address[1])) fail('ISSUER_PROFILE_ADDRESS', 'debe tener el formato Región, CC')
+  // Sin valor por omisión (decisión 0011): sin ISSUER_PROFILE_ADDRESS el perfil
+  // no lleva address; nunca se firma una región que el despliegue no declaró.
+  const rawAddress = process.env.ISSUER_PROFILE_ADDRESS
+  const address = rawAddress?.trim() ? text(rawAddress, 'ISSUER_PROFILE_ADDRESS', 200).split(',').map(s => s.trim()) : undefined
+  if (address && (address.length !== 2 || !address[0] || !/^[A-Z]{2}$/.test(address[1]))) fail('ISSUER_PROFILE_ADDRESS', 'debe tener el formato Región, CC')
   // Local HTTP origins remain possible for isolated QA, never for configured
   // external profile URLs or images.
   // Sin marca en el código (credenciales-comunitarias, decisión 0011): el nombre
@@ -146,6 +158,6 @@ export function issuerProfile(strapi: any, did: string) {
     name: text(process.env.ISSUER_PROFILE_NAME, 'ISSUER_PROFILE_NAME'),
     url: httpsUrl(process.env.ISSUER_PROFILE_URL!, 'ISSUER_PROFILE_URL'),
     image: { id: process.env.ISSUER_PROFILE_IMAGE ? httpsUrl(process.env.ISSUER_PROFILE_IMAGE, 'ISSUER_PROFILE_IMAGE') : defaultImage, type: 'Image' },
-    address: { type: ['Address'], addressRegion: address[0], addressCountryCode: address[1] },
+    ...(address ? { address: { type: ['Address'], addressRegion: address[0], addressCountryCode: address[1] } } : {}),
   }
 }

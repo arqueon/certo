@@ -61,6 +61,35 @@ describe('contrato de metadatos 0023', () => {
     } finally { process.env.ISSUER_PROFILE_NAME = nombre }
   })
 })
+describe('sin marca en el núcleo (decisión 0011)', () => {
+  const strapi = { config: { get: () => 'https://test.org' } }
+  function withEnv(name: string, value: string | undefined, run: () => void) {
+    const original = process.env[name]
+    try { if (value === undefined) delete process.env[name]; else process.env[name] = value; run() }
+    finally { if (original === undefined) delete process.env[name]; else process.env[name] = original }
+  }
+  test('sin ISSUER_PROFILE_ADDRESS el perfil no lleva dirección', () => withEnv('ISSUER_PROFILE_ADDRESS', undefined, () => {
+    expect(issuerProfile(strapi, 'did:web:test.org')).not.toHaveProperty('address')
+  }))
+  test('ISSUER_PROFILE_ADDRESS configurada genera Address y se valida', () => {
+    withEnv('ISSUER_PROFILE_ADDRESS', 'Región, XX', () => {
+      expect(issuerProfile(strapi, 'did:web:test.org').address).toEqual({ type: ['Address'], addressRegion: 'Región', addressCountryCode: 'XX' })
+    })
+    withEnv('ISSUER_PROFILE_ADDRESS', 'Región', () => {
+      expect(() => issuerProfile(strapi, 'did:web:test.org')).toThrow('ISSUER_PROFILE_ADDRESS')
+    })
+  })
+  test('un marco institucional solo se infiere como nivel si el despliegue lo nombra', () => {
+    const level = { alignment: [{ type: ['Alignment'], targetName: 'Nivel II', targetFramework: 'Marco institucional de prueba' }] }
+    withEnv('ISSUER_QUALIFICATION_FRAMEWORKS', undefined, () => {
+      expect(achievement(level).alignment[0]).not.toHaveProperty('targetType')
+      expect(achievement({ alignment: [{ ...level.alignment[0], targetFramework: 'Marco Nacional de Cualificaciones (SEP)' }] }).alignment[0].targetType).toBe('ext:QualificationLevel')
+    })
+    withEnv('ISSUER_QUALIFICATION_FRAMEWORKS', 'Otro; Marco institucional de prueba', () => {
+      expect(achievement(level).alignment[0].targetType).toBe('ext:QualificationLevel')
+    })
+  })
+})
 describe('serialización y privacidad 0023', () => {
   async function metadataFixture() {
     const f = await fixture()
@@ -79,7 +108,8 @@ describe('serialización y privacidad 0023', () => {
     expect(vc.credentialSubject).not.toHaveProperty('tag')
     expect(vc.credentialSubject.narrative).toContain('Curso piloto de ejemplo')
     expect(vc.credentialSubject.achievement.alignment.every((a: any) => a.targetUrl.endsWith('?version=2'))).toBe(true)
-    expect(vc.issuer).toMatchObject({ name: 'Emisor de prueba', url: 'https://emisor.example.test', address: { addressRegion: 'Jalisco', addressCountryCode: 'MX' } })
+    expect(vc.issuer).toMatchObject({ name: 'Emisor de prueba', url: 'https://emisor.example.test' })
+    expect(vc.issuer).not.toHaveProperty('address')
     await expect(require('jsonld').expand(vc, { safe: true, documentLoader: await localDocumentLoader() })).resolves.toBeDefined()
     expect(await verifyDataIntegrity(vc, await verificationLoader(strapi, vc))).toEqual({ valid: true })
     const altered = structuredClone(vc); altered.credentialSubject.term = '2027-A'

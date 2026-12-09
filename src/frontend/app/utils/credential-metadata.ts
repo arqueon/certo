@@ -34,6 +34,11 @@ export function skillFrameworks(config: { skillsFramework?: unknown, skillsFrame
 }
 // Se reconocen por su tipo (ceasn:Competency) y, si falta, por el nombre del marco.
 // Los resultados de aprendizaje también pueden venir como ceasn:Competency: se excluyen por su marco.
+// Nivel de cualificación: por el tipo firmado (ext:QualificationLevel) o, en
+// credenciales anteriores sin tipo, por el nombre del marco.
+function isLevel(a: any) {
+  return a.targetType === 'ext:QualificationLevel' || /Marco Nacional de Cualificaciones|Marco institucional/i.test(a.targetFramework || '')
+}
 function isSkill(a: any, frameworks: string[]) {
   return (a?.targetType === 'ceasn:Competency' && a?.targetFramework !== 'Resultados de aprendizaje')
     || frameworks.includes(a?.targetFramework)
@@ -76,8 +81,8 @@ export function credentialMetadata(credential: any, raw?: any, frameworks: strin
     event: subject.description || subject.narrative,
     outcomes: alignments.filter((a: any) => !isSkill(a, frameworks) && (a.targetFramework === 'Resultados de aprendizaje' || a.targetType === 'ceasn:Competency')),
     skills: skillsOf(alignments, frameworks),
-    levels: alignments.filter((a: any) => /Marco Nacional de Cualificaciones|Marco institucional/i.test(a.targetFramework || '')),
-    otherAlignments: alignments.filter((a: any) => !isSkill(a, frameworks) && a.targetFramework !== 'Resultados de aprendizaje' && a.targetType !== 'ceasn:Competency' && !/Marco Nacional de Cualificaciones|Marco institucional/i.test(a.targetFramework || '')),
+    levels: alignments.filter(isLevel),
+    otherAlignments: alignments.filter((a: any) => !isSkill(a, frameworks) && a.targetFramework !== 'Resultados de aprendizaje' && a.targetType !== 'ceasn:Competency' && !isLevel(a)),
     credits: subject.creditsEarned ?? achievement.creditsAvailable,
     language: ({ es: 'Español', en: 'Inglés', fr: 'Francés', pt: 'Portugués' } as Record<string, string>)[achievement.inLanguage] || achievement.inLanguage,
     catalog: safeHttpUrl(achievement.criteria?.id || raw?.achievement?.criteria?.url),

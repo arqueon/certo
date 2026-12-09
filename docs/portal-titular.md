@@ -38,6 +38,7 @@ Solo en **backend**, por el mecanismo administrado de inyección de secretos. Ni
 | `KEYCLOAK_PUBLIC_URL` | Issuer exacto del realm; HTTPS. Reutiliza el parámetro del parche 0011. |
 | `KEYCLOAK_INTERNAL_URL` | Base del mismo realm para token/JWKS, HTTPS. Si falta se usa el issuer. No reescribe el issuer esperado. |
 | `PORTAL_TITULAR_KEYCLOAK_INTERNAL_URL` | Base HTTPS del realm para token/JWKS del portal. Si falta, se usa `KEYCLOAK_INTERNAL_URL` solo si es HTTPS, y si no, el issuer. Evita tocar el `KEYCLOAK_INTERNAL_URL` HTTP del parche 0011. |
+| `PORTAL_TITULAR_LEGACY_HEADERS` | `true` por omisión durante la transición: además de `X-Certo-Portal-*`, envía el alias `X-UDG-Portal-*`. `false` envía solo el prefijo neutro; usarlo cuando la consola ya acepte `X-Certo-Portal-*`. |
 | `PORTAL_TITULAR_CONSOLA_HTTP_INTERNO` | **Solo laboratorio.** `true` permite `http://` en `PORTAL_TITULAR_CONSOLA_URL` si el host es un nombre de servicio Docker sin punto (red privada). Por omisión, HTTPS obligatorio. |
 | `KEYCLOAK_CLIENT_ID` | Cliente confidencial existente, por omisión `certo`. |
 | `KEYCLOAK_CLIENT_SECRET` | Secreto de ese cliente, requerido. No se reutiliza para la firma a consola. |
@@ -59,7 +60,7 @@ La selección de IP es local al portal y a su rate-limit previo de autenticació
 - **Laboratorio / Cloudflare Tunnel:** seleccionar `cf-connecting-ip` y autorizar únicamente la IP del proceso/contenedor que conecta directamente con Strapi (cloudflared o el último proxy local). Ese trayecto debe aceptar solo tráfico del túnel y conservar el `CF-Connecting-IP` generado por Cloudflare; no basta con recibir una cabecera con ese nombre. No se lee XFF en este modo. Véase [Cloudflare: cabeceras de solicitud](https://developers.cloudflare.com/fundamentals/reference/http-headers/).
 - **Instancia oficial / VM de entrada detrás de Fortinet:** seleccionar `xff-single` y autorizar la IP de esa VM tal como la ve el socket de Strapi. La VM debe **reemplazar**, nunca concatenar, `X-Forwarded-For` por una sola IP verificada del cliente. Si Fortinet hace SNAT, hay que verificar cómo obtiene la VM esa IP; no confiar en XFF aportado por Internet ni suponer que la IP del socket de la VM siempre es la del cliente.
 
-En los modos de cabecera, un par no autorizado se limita a su IP de socket. Para un par autorizado, la cabecera elegida debe contener una única IP literal: ausencia, listas, duplicados combinados, puertos o valores inválidos producen 503, sin recurrir a otra cabecera. Una lista de proxies con entradas inválidas también falla cerrada. No se toman cabeceras `X-UDG-Portal-IP` del navegador. Restringir por red el acceso directo a Strapi y verificar los saltos reales antes de configurar confianza.
+En los modos de cabecera, un par no autorizado se limita a su IP de socket. Para un par autorizado, la cabecera elegida debe contener una única IP literal: ausencia, listas, duplicados combinados, puertos o valores inválidos producen 503, sin recurrir a otra cabecera. Una lista de proxies con entradas inválidas también falla cerrada. No se toman cabeceras `X-Certo-Portal-IP` ni `X-UDG-Portal-IP` del navegador. Restringir por red el acceso directo a Strapi y verificar los saltos reales antes de configurar confianza.
 
 **`proxy.koa` y cookies Secure:** `PORTAL_TITULAR_TRUST_PROXY=false` mantiene desactivada la confianza global de Koa. Este repo no interpreta una variable genérica `TRUST_PROXY`; el interruptor implementado es `PORTAL_TITULAR_TRUST_PROXY`. Las cookies conservan siempre `Secure`, HttpOnly, SameSite=Lax y el prefijo `__Host-`. Con TLS directo hasta Koa no hace falta activar proxy. Si TLS termina antes y Strapi recibe HTTP, Koa necesita reconocer HTTPS para emitirlas; no se debe quitar `Secure` para eludirlo.
 
@@ -90,15 +91,17 @@ Cabeceras generadas por Certo:
 ```text
 Accept: application/json
 Content-Type: application/json; charset=utf-8   # solo POST
-X-UDG-Portal-Version: 1
-X-UDG-Portal-Client: portal-titular
-X-UDG-Portal-Timestamp: <epoch milisegundos como cadena>
-X-UDG-Portal-Nonce: <32 bytes aleatorios en base64url sin padding: 43 caracteres>
-X-UDG-Portal-Actor: <actor64>
-X-UDG-Portal-IP: <IP de conexión o de proxy expresamente confiable>
+X-Certo-Portal-Version: 1
+X-Certo-Portal-Client: portal-titular
+X-Certo-Portal-Timestamp: <epoch milisegundos como cadena>
+X-Certo-Portal-Nonce: <32 bytes aleatorios en base64url sin padding: 43 caracteres>
+X-Certo-Portal-Actor: <actor64>
+X-Certo-Portal-IP: <IP de conexión o de proxy expresamente confiable>
 Idempotency-Key: <clave aleatoria por presentación; ausente en otras acciones>
-X-UDG-Portal-Signature: <64 hex minúsculos>
+X-Certo-Portal-Signature: <64 hex minúsculos>
 ```
+
+**Transición de nombres (decisión 0011).** El prefijo neutro es `X-Certo-Portal-*`. Mientras `PORTAL_TITULAR_LEGACY_HEADERS` no valga `false`, Certo manda además las mismas siete cabeceras con el prefijo anterior `X-UDG-Portal-*`, con valores idénticos: la base firmada no incluye nombres de cabecera, así que una consola que aún solo lee el prefijo anterior sigue verificando. Orden previsto: (1) desplegar la consola que acepta los dos prefijos (y rechaza si ambos llegan con valores distintos); (2) desplegar este Certo; (3) fijar `PORTAL_TITULAR_LEGACY_HEADERS=false`; (4) en un paso posterior, retirar el alias de los dos lados.
 
 ```js
 // Todos los elementos de base son cadenas, sin espacios/saltos agregados.
