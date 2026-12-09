@@ -76,13 +76,25 @@ global.fetch = async () => { throw new Error('Unexpected network call in offline
   await test('signature independently verifies exact UTF-8 bytes, actor and canonical target', () => {
     const h = transport.sign(request, 'a'.repeat(64), '1790700000000', 'n'.repeat(43))
     const hash = crypto.createHash('sha256').update(request.body).digest('hex')
-    const base = JSON.stringify(['1', 'portal-titular', 'POST', '/api/portal-titular/solicitudes-saberes', hash, '1790700000000', 'n'.repeat(43), h['X-UDG-Portal-Actor'], request.ip, request.idempotencyKey])
-    assert.equal(h['X-UDG-Portal-Signature'], crypto.createHmac('sha256', 'a'.repeat(64)).update(base).digest('hex'))
-    assert.deepEqual(JSON.parse(Buffer.from(h['X-UDG-Portal-Actor'], 'base64url')), actor)
+    const base = JSON.stringify(['1', 'portal-titular', 'POST', '/api/portal-titular/solicitudes-saberes', hash, '1790700000000', 'n'.repeat(43), h['X-Certo-Portal-Actor'], request.ip, request.idempotencyKey])
+    assert.equal(h['X-Certo-Portal-Signature'], crypto.createHmac('sha256', 'a'.repeat(64)).update(base).digest('hex'))
+    assert.deepEqual(JSON.parse(Buffer.from(h['X-Certo-Portal-Actor'], 'base64url')), actor)
     for (const modified of [{ ...request, method: 'GET' }, { ...request, target: request.target + '?pagina=1' },
       { ...request, body: request.body + ' ' }, { ...request, actor: { ...actor, email_verified: false } }]) {
-      assert.notEqual(transport.sign(modified, 'a'.repeat(64), '1790700000000', 'n'.repeat(43))['X-UDG-Portal-Signature'], h['X-UDG-Portal-Signature'])
+      assert.notEqual(transport.sign(modified, 'a'.repeat(64), '1790700000000', 'n'.repeat(43))['X-Certo-Portal-Signature'], h['X-Certo-Portal-Signature'])
     }
+  })
+  await test('neutral X-Certo-Portal-* headers; X-UDG-Portal-* only as identical transition alias', () => {
+    const h = transport.sign(request, 'a'.repeat(64), '1790700000000', 'n'.repeat(43))
+    const fields = ['Version', 'Client', 'Timestamp', 'Nonce', 'Actor', 'IP', 'Signature']
+    for (const f of fields) { assert.ok(h['X-Certo-Portal-' + f]); assert.equal(h['X-UDG-Portal-' + f], h['X-Certo-Portal-' + f]) }
+    const previous = process.env.PORTAL_TITULAR_LEGACY_HEADERS
+    process.env.PORTAL_TITULAR_LEGACY_HEADERS = 'false'
+    try {
+      const only = transport.sign(request, 'a'.repeat(64), '1790700000000', 'n'.repeat(43))
+      assert.ok(!Object.keys(only).some(k => /^x-udg-/i.test(k)))
+      assert.equal(only['X-Certo-Portal-Signature'], h['X-Certo-Portal-Signature'])
+    } finally { if (previous === undefined) delete process.env.PORTAL_TITULAR_LEGACY_HEADERS; else process.env.PORTAL_TITULAR_LEGACY_HEADERS = previous }
   })
   await test('session encryption, expiry, wrong key and purpose fail closed', () => {
     const token = session.seal({ actor, exp: Date.now() / 1000 + 300 }, session.config().key, 'session')
@@ -104,12 +116,12 @@ global.fetch = async () => { throw new Error('Unexpected network call in offline
   })
   await test('authenticated proxy signs cookie identity and never browser actor headers', async () => {
     const c = ctx('/api/portal-titular/instancias', 'GET', undefined, true,
-      { 'x-udg-portal-actor': 'forged', 'x-udg-actor-sub': 'attacker', authorization: 'Bearer forged' })
+      { 'x-udg-portal-actor': 'forged', 'x-certo-portal-actor': 'forged', 'x-udg-actor-sub': 'attacker', authorization: 'Bearer forged' })
     c.req.socket = { remoteAddress: '203.0.113.10' }
     let called = false
     global.fetch = async (_, options) => {
       called = true
-      assert.deepEqual(JSON.parse(Buffer.from(options.headers['X-UDG-Portal-Actor'], 'base64url')), actor)
+      assert.deepEqual(JSON.parse(Buffer.from(options.headers['X-Certo-Portal-Actor'], 'base64url')), actor)
       assert.ok(!options.headers.authorization && !options.headers['x-udg-actor-sub'])
       return new Response(JSON.stringify({ data: [{ clave: 'CENTRO', nombre: 'Centro', activa: true, documentId: 'private' }] }))
     }
@@ -254,6 +266,13 @@ global.fetch = async () => { throw new Error('Unexpected network call in offline
       h['content-type'] = 'application/json; charset=utf-8'
       const input = { method, originalUrl: target, request: { header: h, body: { [Symbol.for('unparsedBody')]: req.body } } }
       assert.equal(consumer.verificarPeticion(input).actor.sub, actor.sub)
+      // Una consola que ya lee X-Certo-Portal-* debe aceptar también el envío sin alias.
+      if (consumer.CABECERAS_PORTAL) {
+        const neutral = Object.fromEntries(Object.entries(h).filter(([k]) => !k.startsWith('x-udg-')))
+        assert.equal(consumer.verificarPeticion({ ...input, request: { ...input.request, header: neutral } }).actor.sub, actor.sub)
+        const tampered = { ...input, request: { ...input.request, header: { ...h, 'x-certo-portal-ip': '203.0.113.99' } } }
+        assert.throws(() => consumer.verificarPeticion(tampered))
+      }
       input.request.header['x-udg-portal-ip'] = '203.0.113.99'
       assert.throws(() => consumer.verificarPeticion(input))
     }
@@ -278,7 +297,7 @@ global.fetch = async () => { throw new Error('Unexpected network call in offline
     await transport.proxy({ ...request, method: 'GET', target: '/api/portal-titular/catalogo-publico', action: 'catalogo', body: '', idempotencyKey: undefined }, async (_, options) => {
       publicHeaders = options.headers; return new Response('{"data":[]}')
     })
-    assert.equal(publicHeaders['X-UDG-Portal-Client'], 'portal-titular'); assert.ok(publicHeaders['X-UDG-Portal-Signature']); assert.ok(!publicHeaders['Idempotency-Key'])
+    assert.equal(publicHeaders['X-Certo-Portal-Client'], 'portal-titular'); assert.ok(publicHeaders['X-Certo-Portal-Signature']); assert.ok(!publicHeaders['Idempotency-Key'])
   })
   await test('errors retain status and never expose upstream error text', async () => {
     for (const status of [400, 401, 403, 404, 409, 429, 500, 503]) {

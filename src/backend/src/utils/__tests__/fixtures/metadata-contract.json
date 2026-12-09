@@ -48,7 +48,8 @@
             ],
             "targetName": "Nivel II",
             "targetCode": "II",
-            "targetFramework": "Marco institucional CGAI"
+            "targetFramework": "Marco institucional de microcredenciales",
+            "targetType": "ext:QualificationLevel"
           }
         ],
         "fieldOfStudy": "061 · Tecnologías de la información y la comunicación",
@@ -117,7 +118,8 @@
             ],
             "targetName": "Nivel II",
             "targetCode": "II",
-            "targetFramework": "Marco institucional CGAI"
+            "targetFramework": "Marco institucional de microcredenciales",
+            "targetType": "ext:QualificationLevel"
           }
         ],
         "fieldOfStudy": "061 · Tecnologías de la información y la comunicación",

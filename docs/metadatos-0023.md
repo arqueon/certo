@@ -14,7 +14,7 @@ Se contrastaron el [contexto OB3 3.0.3](https://purl.imsglobal.org/spec/ob/v3p0/
 
 **Nombre:** `name` está definido globalmente por OB3 como `schema:name`, por lo que está disponible en `AchievementSubject`. El esquema de ese objeto admite propiedades adicionales. Además se incluye un `IdentityObject` de tipo `name`: este valor pertenece al vocabulario `IdentifierTypeEnum` que usa `identityType`. Con `hashed: false`, `identityHash` contiene el nombre en claro, sin sal. No se inventa `fullName` ni `ext:name`. Se conserva por separado el correo con SHA-256 y sal aleatoria por credencial.
 
-**Niveles:** OB3 no ofrece un valor simple `Level` ni `QualificationLevel` en `AlignmentTargetType`. Se utiliza su extensión permitida `ext:QualificationLevel` tanto para MNC como para CGAI. El marco y código distinguen ambos. Los resultados de aprendizaje usan `ceasn:Competency`. Esto no afirma que SEP publique un servicio CASE, ni que el nivel sea una rúbrica. La página convierte `nivel_6` en «Nivel 6» exclusivamente para mostrarlo; el código original queda firmado. No calcula nivel ni créditos a partir de horas.
+**Niveles:** OB3 no ofrece un valor simple `Level` ni `QualificationLevel` en `AlignmentTargetType`. Se utiliza su extensión permitida `ext:QualificationLevel` tanto para el MNC como para el marco institucional de la instancia. El marco y código distinguen ambos. El núcleo solo infiere ese tipo, cuando falta `targetType`, para «Marco Nacional de Cualificaciones (SEP)»; el marco propio de cada instancia llega con `targetType` explícito desde la consola o se nombra en `ISSUER_QUALIFICATION_FRAMEWORKS` (lista separada por `;`). El código no nombra ningún marco institucional (decisión 0011). Los resultados de aprendizaje usan `ceasn:Competency`. Esto no afirma que SEP publique un servicio CASE, ni que el nivel sea una rúbrica. La página convierte `nivel_6` en «Nivel 6» exclusivamente para mostrarlo; el código original queda firmado. No calcula nivel ni créditos a partir de horas.
 
 **URL de alineación:** el esquema exige `targetUrl`, pero el ejemplo de transporte no la incluye. Se conserva la enviada; en su ausencia se usa `achievement.criteria.id/url` de la versión y, como último recurso, la URL del logro de Certo. La URL identifica el documento que declara la alineación; no se inventa una URL oficial SEP ni un fragmento inexistente. Conviene que la ficha declare de forma visible todos sus resultados y niveles.
 
@@ -69,10 +69,13 @@ No se modifica `HolderWallet`: ya crea su copia desde el documento completo y co
 
 | Variable | Valor por defecto y validación |
 | --- | --- |
-| `ISSUER_PROFILE_NAME` | `Universidad de Guadalajara`; texto no vacío, máximo 500 caracteres. |
-| `ISSUER_PROFILE_URL` | `https://www.udg.mx`; HTTPS sin credenciales. |
-| `ISSUER_PROFILE_IMAGE` | `${PUBLIC_URL}/marca/escudo-udeg.png`; utiliza el recurso ya presente en `src/frontend/public/marca/`. Un valor explícito debe ser HTTPS. |
-| `ISSUER_PROFILE_ADDRESS` | `Jalisco, MX`; formato `Región, CC`, con código de país de dos letras mayúsculas; genera `Address.addressRegion` y `addressCountryCode`. |
+| `ISSUER_PROFILE_NAME` | Obligatoria, sin valor por omisión (decisión 0011); texto no vacío, máximo 500 caracteres. Sin ella no se emite. |
+| `ISSUER_PROFILE_URL` | Obligatoria, sin valor por omisión; HTTPS sin credenciales. |
+| `ISSUER_PROFILE_IMAGE` | `${PUBLIC_URL}/marca/emisor.png` (carpeta de marca de la instancia). Un valor explícito debe ser HTTPS. |
+| `ISSUER_PROFILE_ADDRESS` | Opcional, sin valor por omisión: si falta, el `Profile` no lleva `address`. Formato `Región, CC`, con código de país de dos letras mayúsculas; genera `Address.addressRegion` y `addressCountryCode`. |
+| `ISSUER_QUALIFICATION_FRAMEWORKS` | Opcional. Nombres de marco, separados por `;`, cuyos alineamientos sin `targetType` se firman como `ext:QualificationLevel` (además del MNC). Sirve de transición mientras la consola no mande el tipo explícito. |
+
+El ejemplo firmado de abajo conserva los valores con los que se generó (dirección y nombre de marco de una instancia); no son valores por omisión del núcleo.
 
 Se aplican al serializar una credencial **nueva**, sin tocar el nombre de la fila del perfil ni su dueño. No cambian las variables `ISSUER_DID_WEB_*` ni el DID. La base de la imagen procede de `PUBLIC_URL` (o de `server.url` en QA). El arnés permite HTTP únicamente en su origen loopback; no relaja la validación HTTPS del transporte ni de variables explícitas.
 
