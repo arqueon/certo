@@ -12,3 +12,4 @@
 ## Flujo en Orca y memoria
 - **Hindsight:** consultar/retener en `arq-udgplus` (y `arq-agentes` si el cambio es compartido con Potencia Común), sin secretos.
 - **Git / `repos`:** trabajar en rama propia y hacer commit + push al terminar para sincronizar toda la flota.
+- **Puertos por worktree:** `orca.yaml` + `scripts/orca-worktree.sh` reservan puertos únicos (Nuxt 3400-3499, Strapi 1500-1599); usa `bash scripts/orca-worktree.sh info`.
