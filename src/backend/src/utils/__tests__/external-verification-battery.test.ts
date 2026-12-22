@@ -177,7 +177,10 @@ describe.each(SUITES)('A/B · emisor externo sintético con %s', suite => {
     const result = await verifyExternalCredential(credential, { fetchJson: offline })
     expect(result).toMatchObject({ verified: true, proof: PROOF_LABEL[suite], issuer: did })
     expect(offline).not.toHaveBeenCalled()
-  })
+  // First test of the file: it pays the cold load of the verifier modules
+  // (~1.9 s with an empty Jest cache here, several times that on a slow CI
+  // runner), so it needs more than Jest's default 5 s. The others run warm.
+  }, 30_000)
 
   test('did:web: verifica leyendo solo el documento DID del emisor', async () => {
     const { credential, didDocument, didUrl } = await issue(suite, { web: true })
