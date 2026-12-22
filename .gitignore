@@ -53,3 +53,6 @@ VISION.md
 # Orca worktrees (puertos y PID files locales)
 .orca-worktree.env
 .orca-worktree*.pid
+.orca-worktree.env.*
+.orca-worktree*.lock
+.orca-worktree*.pid.*

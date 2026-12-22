@@ -8,8 +8,11 @@
 #   ORCA_WORKSPACE_NAME (o basename del worktree) y escribe .orca-worktree.env.
 #   Es idempotente: si el archivo ya es válido para este nombre, lo conserva.
 # - Los comandos dev-*/test-* instalan dependencias solo si faltan (bajo demanda).
-# - archive solo detiene procesos que este script inició (PID files
-#   .orca-worktree-*.pid); nunca hace pkill por nombre o ruta.
+# - La reserva de puertos se serializa con flock en el directorio común de git
+#   (compartido por todos los worktrees); arranques por servicio, con lock propio.
+# - archive solo detiene procesos que este script inició: el registro guarda
+#   pid, starttime, pgid, sid y un token de entorno, y todo se verifica antes de
+#   matar; nunca hace pkill por nombre o ruta.
 set -euo pipefail
 
 # ---- Parámetros del proyecto (únicos valores a cambiar al reutilizar) ----
@@ -26,6 +29,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/.orca-worktree.env"
 PID_FE="$ROOT/.orca-worktree-frontend.pid"
 PID_BE="$ROOT/.orca-worktree-backend.pid"
+# Lock compartido por todos los worktrees del repo (directorio común de git).
+GIT_COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$ROOT")"
+PORT_LOCK="$GIT_COMMON/orca-worktree-ports.lock"
 
 # Puerto determinista dentro de [min,max] a partir de una semilla. Si está
 # ocupado (bind) o reservado por otro worktree del mismo repo, prueba el siguiente.
@@ -74,24 +80,42 @@ in_range() { # valor min max
   [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
-env_is_valid() {
-  [ -f "$ENV_FILE" ] || return 1
-  local name="$1" ws="" fe="" be="" k v
-  while IFS='=' read -r k v; do
-    v="${v%\"}"; v="${v#\"}"
-    case "$k" in
-      ORCA_WORKSPACE_NAME) ws="$v" ;;
-      ORCA_FRONTEND_PORT) fe="$v" ;;
-      ORCA_BACKEND_PORT) be="$v" ;;
-    esac
-  done < "$ENV_FILE"
-  [ "$ws" = "$name" ] && in_range "$fe" "$FE_PORT_MIN" "$FE_PORT_MAX" && in_range "$be" "$BE_PORT_MIN" "$BE_PORT_MAX"
+# Nombre del workspace (saneado) para este worktree.
+workspace_name() {
+  local n="${ORCA_WORKSPACE_NAME:-$(basename "$ROOT")}"
+  printf '%s' "$n" | tr -c 'A-Za-z0-9._-' '_'
 }
 
+# Lee .orca-worktree.env como DATOS (sin source) y valida nombre y rangos.
+# Deja ENV_WS / ENV_FE / ENV_BE. Uso: env_is_valid <nombre-esperado>
+ENV_WS="" ENV_FE="" ENV_BE=""
+env_is_valid() {
+  local name="$1" line n=0
+  ENV_WS="" ENV_FE="" ENV_BE=""
+  [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1)); [ "$n" -le 10 ] || return 1
+    if [[ "$line" =~ ^(ORCA_WORKSPACE_NAME|ORCA_FRONTEND_PORT|ORCA_BACKEND_PORT)=\"([A-Za-z0-9._-]*)\"$ ]]; then
+      case "${BASH_REMATCH[1]}" in
+        ORCA_WORKSPACE_NAME) ENV_WS="${BASH_REMATCH[2]}" ;;
+        ORCA_FRONTEND_PORT) ENV_FE="${BASH_REMATCH[2]}" ;;
+        ORCA_BACKEND_PORT) ENV_BE="${BASH_REMATCH[2]}" ;;
+      esac
+    else
+      return 1
+    fi
+  done < "$ENV_FILE"
+  [ -n "$ENV_WS" ] && [ "$ENV_WS" = "$name" ] \
+    && in_range "$ENV_FE" "$FE_PORT_MIN" "$FE_PORT_MAX" \
+    && in_range "$ENV_BE" "$BE_PORT_MIN" "$BE_PORT_MAX"
+}
+
+# Valida el archivo (o lo regenera con setup) y expone ORCA_* como variables.
 load_env() {
-  [ -f "$ENV_FILE" ] || bash "$0" setup >/dev/null
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
+  local name; name="$(workspace_name)"
+  env_is_valid "$name" || { bash "$0" setup >/dev/null; env_is_valid "$name" \
+    || { echo "No se pudo obtener un .orca-worktree.env válido." >&2; exit 1; }; }
+  ORCA_WORKSPACE_NAME="$ENV_WS"; ORCA_FRONTEND_PORT="$ENV_FE"; ORCA_BACKEND_PORT="$ENV_BE"
 }
 
 proc_start() { # starttime (campo 22 de /proc/PID/stat); vacío si no existe
@@ -102,47 +126,97 @@ proc_start() { # starttime (campo 22 de /proc/PID/stat); vacío si no existe
   echo "${20}"
 }
 
-# Ejecuta un comando en su propio grupo de procesos, registra "pid starttime"
-# en el PID file y limpia al terminar. Reenvía señales al grupo.
+group_alive() { # pgid: ¿queda algún proceso vivo (no zombi) en el grupo?
+  ps -eo pgid=,stat= 2>/dev/null | awk -v g="$1" '$1==g && $2 !~ /^Z/ {f=1} END{exit !f}'
+}
+
+pid_info() { # pid → "pgid sid"
+  ps -o pgid=,sid= -p "$1" 2>/dev/null | awk '{print $1, $2}'
+}
+
+has_token() { # pid token: el entorno inicial del proceso contiene el token
+  tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qx "ORCA_WORKTREE_TOKEN=$2"
+}
+
+# Registro: "pid starttime pgid sid token". El proceso lo lanza este script con
+# setsid (lidera su grupo y sesión) y un token en su entorno.
+registered_alive() { # pidfile → 0 si el registro describe un proceso vivo nuestro
+  local pid start pgid sid tok extra
+  [ -f "$1" ] && read -r pid start pgid sid tok extra < "$1" 2>/dev/null || return 1
+  [[ "${pid:-}" =~ ^[0-9]+$ ]] && [ -n "${start:-}" ] && [ "$(proc_start "$pid")" = "$start" ]
+}
+
+# Ejecuta un comando en su propio grupo/sesión; la comprobación, el arranque y
+# el registro están serializados por un lock por servicio.
 run_registered() { # pidfile cmd...
   local pidfile="$1"; shift
-  if [ -f "$pidfile" ] && read -r opid ostart < "$pidfile" 2>/dev/null \
-     && [ -n "${opid:-}" ] && [ "$(proc_start "$opid")" = "${ostart:-x}" ]; then
+  local lock="${pidfile%.pid}.lock" lockfd
+  exec {lockfd}>"$lock"
+  flock "$lockfd"
+  if registered_alive "$pidfile"; then
+    read -r opid _ < "$pidfile"
     echo "Ya hay un proceso registrado en $(basename "$pidfile") (pid $opid). Ejecuta 'archive' primero." >&2
     exit 1
   fi
-  setsid "$@" &
+  local tok; tok="$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  ORCA_WORKTREE_TOKEN="$tok" setsid "$@" {lockfd}>&- &
   local pid=$!
-  echo "$pid $(proc_start "$pid")" > "$pidfile"
+  # Espera a que setsid haya creado la sesión (el pid pasa a liderar grupo y sesión).
+  for _ in $(seq 1 50); do [ "$(pid_info "$pid")" = "$pid $pid" ] && break; sleep 0.1; done
+  if [ "$(pid_info "$pid")" != "$pid $pid" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    echo "No se pudo crear grupo/sesión propios para el proceso; abortado." >&2
+    exit 1
+  fi
+  local rec="$pid $(proc_start "$pid") $pid $pid $tok"
+  echo "$rec" > "$pidfile"
+  flock -u "$lockfd"; exec {lockfd}>&-
   trap 'kill -TERM -- "-$pid" 2>/dev/null || true' INT TERM
-  trap 'rm -f "$pidfile"' EXIT
+  trap '
+    exec {lockfd}>"$lock"; flock "$lockfd"
+    [ "$(cat "$pidfile" 2>/dev/null)" = "$rec" ] && rm -f "$pidfile"
+    exec {lockfd}>&-' EXIT
   local rc=0
   wait "$pid" || rc=$?
-  # Si la señal interrumpió wait, espera a que el grupo termine de verdad.
+  # Si la señal interrumpió wait, espera a que el proceso termine de verdad.
   while kill -0 "$pid" 2>/dev/null; do wait "$pid" 2>/dev/null || sleep 0.2; done
   exit "$rc"
 }
 
-# Detiene solo el proceso (y su grupo) registrado en un PID file.
+# Detiene solo el proceso (y su grupo) registrado, tras comprobar propiedad.
 stop_registered() { # pidfile etiqueta
-  local pidfile="$1" label="$2" pid start
-  [ -f "$pidfile" ] || return 0
-  if read -r pid start < "$pidfile" 2>/dev/null && [[ "${pid:-}" =~ ^[0-9]+$ ]] \
-     && [ -n "${start:-}" ] && [ "$(proc_start "$pid")" = "$start" ]; then
-    # Grupo propio (lo creó setsid): se detiene el grupo; si no, solo el pid.
-    local target="$pid"
-    [ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" = "$pid" ] && target="-$pid"
-    kill -TERM -- "$target" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 0.25
-    done
-    if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$target" 2>/dev/null || true; fi
-    echo "Detenido $label (pid $pid)."
-  else
-    echo "PID file de $label obsoleto o inválido: no se mata nada."
+  local pidfile="$1" label="$2" pid start pgid sid tok extra
+  local lockfd; exec {lockfd}>"${pidfile%.pid}.lock"; flock "$lockfd"
+  if [ ! -f "$pidfile" ]; then exec {lockfd}>&-; return 0; fi
+  if ! read -r pid start pgid sid tok extra < "$pidfile" 2>/dev/null \
+     || ! [[ "${pid:-}" =~ ^[0-9]+$ && "${pgid:-}" =~ ^[0-9]+$ && "${sid:-}" =~ ^[0-9]+$ ]] \
+     || [ -z "${start:-}" ] || [ -z "${tok:-}" ] || [ -n "${extra:-}" ]; then
+    echo "Registro de $label inconsistente: no se mata nada."
+    rm -f "$pidfile"; exec {lockfd}>&-; return 0
   fi
-  rm -f "$pidfile"
+  if [ "$(proc_start "$pid")" != "$start" ]; then
+    echo "Registro de $label obsoleto (el proceso ya no existe): no se mata nada."
+    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+  fi
+  # Propiedad: el pid debe liderar su grupo y su sesión (creados por setsid) y
+  # llevar el token de este lanzamiento.
+  if [ "$pgid" != "$pid" ] || [ "$sid" != "$pid" ] \
+     || [ "$(pid_info "$pid")" != "$pid $pid" ] || ! has_token "$pid" "$tok"; then
+    echo "El pid $pid de $label no es un lanzamiento propio verificable: no se mata nada."
+    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+  fi
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  for _ in $(seq 1 20); do group_alive "$pgid" || break; sleep 0.25; done
+  if group_alive "$pgid"; then
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+    for _ in $(seq 1 10); do group_alive "$pgid" || break; sleep 0.2; done
+  fi
+  if group_alive "$pgid"; then
+    echo "ERROR: quedan procesos vivos en el grupo de $label (pgid $pgid); registro conservado." >&2
+    exec {lockfd}>&-; return 1
+  fi
+  echo "Detenido $label (grupo $pgid, sin procesos vivos)."
+  rm -f "$pidfile"; exec {lockfd}>&-
 }
 
 require_deps_npm() { [ -d "$ROOT/$BACKEND_DIR/node_modules" ] || npm --prefix "$ROOT/$BACKEND_DIR" ci; }
@@ -152,18 +226,21 @@ cmd="${1:-setup}"
 case "$cmd" in
   setup)
     cd "$ROOT"
-    name="${ORCA_WORKSPACE_NAME:-$(basename "$ROOT")}"
-    name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')"
+    name="$(workspace_name)"
+    tmp=""
+    trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
+    # Validación, selección y escritura bajo un lock común a todos los worktrees.
+    exec 9>"$PORT_LOCK"
+    flock 9
     if env_is_valid "$name"; then
-      source "$ENV_FILE"
-      echo "$PROJECT_NAME ya preparado ($name) — Frontend :$ORCA_FRONTEND_PORT · Backend :$ORCA_BACKEND_PORT"
+      echo "$PROJECT_NAME ya preparado ($name) — Frontend :$ENV_FE · Backend :$ENV_BE"
       exit 0
     fi
     fe="$(pick_port "$name:fe" "$FE_PORT_MIN" "$FE_PORT_MAX" ORCA_FRONTEND_PORT)"
     be="$(pick_port "$name:be" "$BE_PORT_MIN" "$BE_PORT_MAX" ORCA_BACKEND_PORT)"
     tmp="$(mktemp "$ROOT/.orca-worktree.env.XXXXXX")"
     printf 'ORCA_WORKSPACE_NAME="%s"\nORCA_FRONTEND_PORT="%s"\nORCA_BACKEND_PORT="%s"\n' "$name" "$fe" "$be" > "$tmp"
-    mv "$tmp" "$ENV_FILE"
+    mv "$tmp" "$ENV_FILE"; tmp=""
     echo "$PROJECT_NAME preparado ($name) — Frontend :$fe · Backend :$be"
     ;;
 
@@ -222,10 +299,19 @@ EOF
     ;;
 
   archive)
-    stop_registered "$PID_FE" frontend
-    stop_registered "$PID_BE" backend
-    rm -f "$ENV_FILE"
-    echo "Worktree limpiado ($PROJECT_NAME): solo procesos registrados y archivos temporales."
+    rc=0
+    stop_registered "$PID_FE" frontend || rc=1
+    stop_registered "$PID_BE" backend || rc=1
+    exec 9>"$PORT_LOCK"; flock 9
+    rm -f "$ENV_FILE" "$ROOT"/.orca-worktree.env.*
+    exec 9>&-
+    if [ "$rc" -eq 0 ]; then
+      rm -f "$ROOT"/.orca-worktree-*.lock
+      echo "Worktree limpiado ($PROJECT_NAME): solo procesos registrados y archivos temporales."
+    else
+      echo "Limpieza incompleta: hay procesos propios que no se pudieron detener." >&2
+    fi
+    exit "$rc"
     ;;
 
   *)
