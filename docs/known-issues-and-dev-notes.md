@@ -111,9 +111,14 @@ several of them are the kind of thing that tends to silently regress.
    Optional `SMTP_TLS_CA_FILE` and `SMTP_TLS_SERVERNAME` can also be set to
    trust a specific PEM certificate/CA (replacing Node's default CA store for
    SMTP) and verify an expected certificate hostname without disabling TLS
-   verification; pair them with `SMTP_REQUIRE_TLS=true` when using STARTTLS.
-   An invalid or missing `SMTP_TLS_CA_FILE` fails startup immediately. See
-   [strapi-and-credentials.md](./strapi-and-credentials.md#the-email-provider-now-reads-from-env).
+   verification. Setting either variable forces `requireTLS: true` unless
+   `SMTP_SECURE=true`. `SMTP_TLS_CA_FILE` is read in `bootstrap()` (not during
+   config load, so `strapi build` and tools still work): missing/invalid files
+   log a visible error and disable email fail-closed without stopping issuance,
+   verification, or revocation; expired/expiring (<30d) certs log error/warn.
+   See [strapi-and-credentials.md](./strapi-and-credentials.md#the-email-provider-now-reads-from-env)
+   for rotation (restart, new cert first when Subject matches, remove vars when
+   moving to a public CA) and container mounting.
 
 8. **[Fixed] Backend Dockerfile booted in dev mode.**
    `src/backend/Dockerfile` built with `npm run build` but started the

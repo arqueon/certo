@@ -1,70 +1,9 @@
-import { X509Certificate } from 'node:crypto';
-import fs from 'node:fs';
+import { buildBaseSmtpTlsConfig } from '../src/bootstrap/smtp-tls';
 
-const PEM_CERT_BEGIN = '-----BEGIN CERTIFICATE-----';
-const PEM_CERT_BLOCK = /-----BEGIN CERTIFICATE-----[\r\n]+[\s\S]*?-----END CERTIFICATE-----/g;
+export default ({ env }) => {
+  const smtpTls = buildBaseSmtpTlsConfig(env);
 
-function readEnvString(env: (key: string, defaultValue?: string) => unknown, key: string): string {
-  const value = env(key, '');
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function loadSmtpTlsCa(caFile: string): string {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(caFile);
-  } catch (err: any) {
-    const code = err?.code ? ` (${err.code})` : '';
-    throw new Error(`SMTP_TLS_CA_FILE cannot be read: "${caFile}"${code}`);
-  }
-  if (!stat.isFile()) {
-    throw new Error(`SMTP_TLS_CA_FILE must point to a regular file: "${caFile}"`);
-  }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(caFile, 'utf8');
-  } catch (err: any) {
-    const code = err?.code ? ` (${err.code})` : '';
-    throw new Error(`SMTP_TLS_CA_FILE cannot be read: "${caFile}"${code}`);
-  }
-
-  const beginCount = content.split(PEM_CERT_BEGIN).length - 1;
-  const blocks = content.match(PEM_CERT_BLOCK) ?? [];
-  if (beginCount === 0 || blocks.length === 0) {
-    throw new Error(`SMTP_TLS_CA_FILE contains no PEM certificate: "${caFile}"`);
-  }
-  if (blocks.length !== beginCount) {
-    throw new Error(`SMTP_TLS_CA_FILE contains a truncated PEM certificate block: "${caFile}"`);
-  }
-
-  for (let i = 0; i < blocks.length; i++) {
-    try {
-      new X509Certificate(blocks[i]);
-    } catch {
-      throw new Error(`SMTP_TLS_CA_FILE contains an invalid X.509 certificate (block ${i + 1}): "${caFile}"`);
-    }
-  }
-
-  return blocks.join('\n');
-}
-
-function buildSmtpTlsOptions(env: (key: string, defaultValue?: string) => unknown) {
-  const caFile = readEnvString(env, 'SMTP_TLS_CA_FILE');
-  const servername = readEnvString(env, 'SMTP_TLS_SERVERNAME');
-
-  const tls: { ca?: string; servername?: string } = {};
-  if (caFile) {
-    tls.ca = loadSmtpTlsCa(caFile);
-  }
-  if (servername) {
-    tls.servername = servername;
-  }
-
-  return Object.keys(tls).length > 0 ? { tls } : {};
-}
-
-export default ({ env }) => ({
+  return {
   documentation: {
     enabled: true,
     config: {
@@ -168,9 +107,9 @@ export default ({ env }) => ({
         // Defaults suit both Ethereal (opportunistic STARTTLS on 587) and
         // Mailhog (plain SMTP, no TLS support) without extra config.
         secure: env.bool('SMTP_SECURE', false), // true for 465, false for other ports
-        requireTLS: env.bool('SMTP_REQUIRE_TLS', false), // force STARTTLS; Mailhog can't do this
+        requireTLS: smtpTls.requireTLS, // force STARTTLS; Mailhog can't do this
         ignoreTLS: false, // Don't ignore TLS
-        ...buildSmtpTlsOptions(env),
+        ...(smtpTls.tls ? { tls: smtpTls.tls } : {}),
       },
       settings: {
         defaultFrom: env('SMTP_FROM', 'gw7t4cqccle4qv53@ethereal.email'),
@@ -178,4 +117,5 @@ export default ({ env }) => ({
       },
     },
   },
-});
+  };
+};
