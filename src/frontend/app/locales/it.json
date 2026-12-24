@@ -308,11 +308,16 @@
       "unknownRecipient": "Destinatario #{index}",
       "metaExpires": "Scade il {date}",
       "actions": {
-        "copyCsv": "Copia elenco (CSV)",
-        "copiedCsv": "Elenco copiato",
-        "downloadCsv": "Scarica CSV",
+        "downloadNotIssuedCsv": "Scarica non emesse (CSV)",
         "loadNotIssued": "Carica non emesse nel modulo",
+        "copyCheckList": "Copia elenco da verificare",
+        "copiedCheckList": "Elenco da verificare copiato",
+        "downloadCheckList": "Scarica elenco da verificare (CSV)",
         "signInAgain": "Accedi di nuovo"
+      },
+      "csvErrors": {
+        "checkListNotImportable": "Questo file è un elenco di credenziali da verificare, non un lotto importabile. Controlla le credenziali esistenti prima di emettere di nuovo.",
+        "emptyOrInvalid": "Il file CSV è vuoto o non valido. Includi le colonne name ed email e riprova."
       },
       "columns": {
         "recipient": "Destinatario",

@@ -11,8 +11,11 @@ import {
   buildUncertainRows,
   classifyBatchRequestError,
   classifyBatchRow,
-  formatRecipientsAsCsv,
+  extractNotIssuedRecipients,
+  formatCheckBeforeRetryCsv,
+  formatNotIssuedCsv,
   hasSubmittableRecipients,
+  parseRecipientsCsv,
   summarizeBatchResults,
   translateServerReasonKey,
 } from '~/utils/issuance-results'
@@ -81,15 +84,17 @@ const isLoading = ref(false)
 const error = ref<string | null>(null)
 const isLoadingTemplates = ref(false)
 const csvUploaded = ref(false)
+const csvError = ref<string | null>(null)
 const csvInputRef = ref<HTMLInputElement | null>(null)
 const outcomeFocusRef = ref<HTMLElement | null>(null)
 const batchResults = ref<ClassifiedIssuanceRow[]>([])
 const requestOutcome = ref<ClassifiedRequestError | null>(null)
-const copiedCsv = ref(false)
+const copiedCheckList = ref(false)
 const liveAnnouncement = ref('')
 
 const batchSummary = computed(() => summarizeBatchResults(batchResults.value))
 const notIssuedRows = computed(() => batchResults.value.filter(row => row.status === 'not_issued'))
+const checkBeforeRetryRows = computed(() => batchResults.value.filter(row => row.status === 'check_before_retry'))
 const canSubmit = computed(() =>
   !isLoading.value
   && Boolean(selectedTemplate.value)
@@ -246,52 +251,36 @@ function handleFileUpload(event: Event) {
   reader.onload = () => {
     try {
       const content = reader.result as string
-      const lines = content.split(/\r?\n/)
-      if (lines.length < 2) {
-        throw new Error('CSV file is empty or invalid.')
-      }
-      const header = lines[0].split(',').map(h => h.trim().toLowerCase())
-      const nameIdx = header.indexOf('name')
-      const emailIdx = header.indexOf('email')
-      const orgIdx = header.indexOf('organization')
-      const expIdx = header.indexOf('expirationdate')
-
-      const parsedRecipients: Recipient[] = []
-      for (let i = 1; i < lines.length; i++) {
-        if (!lines[i].trim()) {
-          continue
+      const parsed = parseRecipientsCsv(content)
+      if (!parsed.ok) {
+        csvError.value = parsed.errorCode === 'check_list_not_importable'
+          ? t('issue.results.csvErrors.checkListNotImportable')
+          : t('issue.results.csvErrors.emptyOrInvalid')
+        recipients.value = [{ name: '', email: '', expirationDate: '' }]
+        csvUploaded.value = false
+        if (csvInputRef.value) {
+          csvInputRef.value.value = ''
         }
-        const row = lines[i].split(',')
-        const name = row[nameIdx]?.trim()
-        const email = row[emailIdx]?.trim()
-        const organization = orgIdx !== -1 ? row[orgIdx]?.trim() : ''
-        const expirationDate = expIdx !== -1 ? row[expIdx]?.trim() : ''
-        if (name && email) {
-          parsedRecipients.push({
-            name,
-            email,
-            organization,
-            expirationDate
-          })
-        }
+        return
       }
-      if (parsedRecipients.length === 0) {
-        throw new Error('CSV file is empty or invalid. Please check the file and try again.')
-      }
-      recipients.value = parsedRecipients
+      recipients.value = parsed.recipients
       csvUploaded.value = true
+      csvError.value = null
       error.value = null
     }
     catch (err) {
       console.error('Error parsing CSV:', err)
-      error.value = err instanceof Error ? err.message : 'Failed to parse CSV file'
+      csvError.value = t('issue.results.csvErrors.emptyOrInvalid')
       recipients.value = [{ name: '', email: '', expirationDate: '' }]
       csvUploaded.value = false
+      if (csvInputRef.value) {
+        csvInputRef.value.value = ''
+      }
     }
   }
   reader.onerror = () => {
     console.error('Error reading file:', reader.error)
-    error.value = 'Failed to read CSV file'
+    csvError.value = t('issue.results.csvErrors.emptyOrInvalid')
     csvUploaded.value = false
   }
   reader.readAsText(file)
@@ -300,6 +289,7 @@ function handleFileUpload(event: Event) {
 function resetBatchInputs() {
   recipients.value = [{ name: '', email: '', expirationDate: '' }]
   csvUploaded.value = false
+  csvError.value = null
   if (csvInputRef.value) {
     csvInputRef.value.value = ''
   }
@@ -312,7 +302,7 @@ function clearCsvRecipients() {
 function dismissResults() {
   batchResults.value = []
   requestOutcome.value = null
-  copiedCsv.value = false
+  copiedCheckList.value = false
   liveAnnouncement.value = ''
 }
 
@@ -332,11 +322,39 @@ function countLabel(
   return t(`issue.results.counts.${kind}${suffix}`, { count })
 }
 
-async function copyResultsCsv() {
-  if (batchResults.value.length === 0) {
+function triggerCsvDownload(csv: string, filename: string) {
+  if (!csv || typeof document === 'undefined') {
     return
   }
-  const csv = formatRecipientsAsCsv(batchResults.value)
+  // UTF-8 BOM ensures Excel opens accented characters cleanly; parseRecipientsCsv strips it on re-upload.
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
+function downloadNotIssuedCsv() {
+  const csv = formatNotIssuedCsv(batchResults.value)
+  triggerCsvDownload(csv, 'not-issued-recipients.csv')
+}
+
+function buildCheckListCsv(): string {
+  return formatCheckBeforeRetryCsv(batchResults.value, {
+    statusLabel: t('issue.results.status.checkBeforeRetry'),
+    detailForRow: row => rowDetailText(row),
+  })
+}
+
+async function copyCheckListCsv() {
+  const csv = buildCheckListCsv()
+  if (!csv) {
+    return
+  }
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(csv)
@@ -352,43 +370,27 @@ async function copyResultsCsv() {
       document.execCommand('copy')
       document.body.removeChild(textarea)
     }
-    copiedCsv.value = true
-    liveAnnouncement.value = t('issue.results.actions.copiedCsv')
+    copiedCheckList.value = true
+    liveAnnouncement.value = t('issue.results.actions.copiedCheckList')
   }
   catch (err) {
-    console.error('Error copying CSV:', err)
+    console.error('Error copying check list CSV:', err)
   }
 }
 
-function downloadResultsCsv() {
-  if (batchResults.value.length === 0 || typeof document === 'undefined') {
-    return
-  }
-  const csv = formatRecipientsAsCsv(batchResults.value)
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = 'issuance-results.csv'
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  URL.revokeObjectURL(url)
+function downloadCheckListCsv() {
+  const csv = buildCheckListCsv()
+  triggerCsvDownload(csv, 'check-before-retry-list.csv')
 }
 
 function loadNotIssuedIntoForm() {
-  const rows = notIssuedRows.value
-  if (rows.length === 0) {
+  const restored = extractNotIssuedRecipients(batchResults.value)
+  if (restored.length === 0) {
     return
   }
-  const restored: Recipient[] = rows.map(row => ({
-    name: row.recipientName || '',
-    email: row.recipient || '',
-    organization: row.organization || '',
-    expirationDate: row.expirationDate || '',
-  }))
   recipients.value = restored
   csvUploaded.value = restored.length > 1
+  csvError.value = null
 }
 
 async function focusOutcomeRegion(announcement: string) {
@@ -414,7 +416,7 @@ async function handleIssue() {
   isLoading.value = true
   requestOutcome.value = null
   batchResults.value = []
-  copiedCsv.value = false
+  copiedCheckList.value = false
 
   let announcement = ''
 
@@ -700,6 +702,27 @@ function formatDate(date: string) {
                     </div>
                   </div>
 
+                  <!-- Inline CSV import error (e.g. attempting to upload a check-before-retry list) -->
+                  <div
+                    v-if="csvError"
+                    role="alert"
+                    data-testid="csv-import-error"
+                    class="rounded-lg border-2 border-red-400 bg-red-50 p-3 text-sm text-red-950 flex items-start gap-2.5"
+                  >
+                    <span class="w-5 h-5 i-heroicons-x-circle text-red-700 shrink-0 mt-0.5" aria-hidden="true" />
+                    <p class="flex-1">
+                      {{ csvError }}
+                    </p>
+                    <button
+                      type="button"
+                      class="inline-flex items-center justify-center min-h-8 min-w-8 rounded-md p-1 hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current"
+                      @click="csvError = null"
+                    >
+                      <span class="sr-only">{{ t('issue.results.dismiss') }}</span>
+                      <span class="w-4 h-4 i-heroicons-x-mark" aria-hidden="true" />
+                    </button>
+                  </div>
+
                   <!-- If CSV uploaded, show summary and clear button -->
                   <div v-if="csvUploaded" class="bg-gray-50 border border-gray-200 rounded-lg p-4 mt-2">
                     <div class="flex items-center justify-between mb-2">
@@ -903,35 +926,47 @@ function formatDate(date: string) {
                     <h3 id="batch-results-heading" class="text-sm font-semibold text-text-primary">
                       {{ t('issue.results.heading') }}
                     </h3>
-                    <div class="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        data-testid="copy-results-csv"
-                        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-gray-300 bg-white text-xs font-medium text-gray-800 hover:bg-gray-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-700"
-                        @click="copyResultsCsv"
-                      >
-                        <span class="w-3.5 h-3.5 i-heroicons-clipboard-document" aria-hidden="true" />
-                        <span>{{ copiedCsv ? t('issue.results.actions.copiedCsv') : t('issue.results.actions.copyCsv') }}</span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="download-results-csv"
-                        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-gray-300 bg-white text-xs font-medium text-gray-800 hover:bg-gray-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-700"
-                        @click="downloadResultsCsv"
-                      >
-                        <span class="w-3.5 h-3.5 i-heroicons-arrow-down-tray" aria-hidden="true" />
-                        <span>{{ t('issue.results.actions.downloadCsv') }}</span>
-                      </button>
-                      <button
-                        v-if="notIssuedRows.length > 0"
-                        type="button"
-                        data-testid="load-not-issued"
-                        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-red-300 bg-red-50 text-xs font-medium text-red-900 hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700"
-                        @click="loadNotIssuedIntoForm"
-                      >
-                        <span class="w-3.5 h-3.5 i-heroicons-arrow-uturn-left" aria-hidden="true" />
-                        <span>{{ t('issue.results.actions.loadNotIssued') }}</span>
-                      </button>
+                    <div v-if="notIssuedRows.length > 0 || checkBeforeRetryRows.length > 0" class="flex flex-wrap items-center gap-2">
+                      <template v-if="notIssuedRows.length > 0">
+                        <button
+                          type="button"
+                          data-testid="load-not-issued"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-red-300 bg-red-50 text-xs font-medium text-red-900 hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700"
+                          @click="loadNotIssuedIntoForm"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-arrow-uturn-left" aria-hidden="true" />
+                          <span>{{ t('issue.results.actions.loadNotIssued') }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="download-not-issued-csv"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-red-300 bg-white text-xs font-medium text-red-900 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700"
+                          @click="downloadNotIssuedCsv"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-arrow-down-tray" aria-hidden="true" />
+                          <span>{{ t('issue.results.actions.downloadNotIssuedCsv') }}</span>
+                        </button>
+                      </template>
+                      <template v-if="checkBeforeRetryRows.length > 0">
+                        <button
+                          type="button"
+                          data-testid="copy-check-list"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-indigo-300 bg-indigo-50 text-xs font-medium text-indigo-950 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-700"
+                          @click="copyCheckListCsv"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-clipboard-document" aria-hidden="true" />
+                          <span>{{ copiedCheckList ? t('issue.results.actions.copiedCheckList') : t('issue.results.actions.copyCheckList') }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="download-check-list"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-8 rounded-md border border-indigo-300 bg-white text-xs font-medium text-indigo-950 hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-700"
+                          @click="downloadCheckListCsv"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-arrow-down-tray" aria-hidden="true" />
+                          <span>{{ t('issue.results.actions.downloadCheckList') }}</span>
+                        </button>
+                      </template>
                     </div>
                   </div>
                   <div
