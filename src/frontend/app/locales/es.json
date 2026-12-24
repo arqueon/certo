@@ -315,16 +315,28 @@
       "caption": "Resultado de la emisión por destinatario",
       "dismiss": "Cerrar",
       "unknownRecipient": "Destinatario #{index}",
+      "metaExpires": "Caduca: {date}",
+      "actions": {
+        "copyCsv": "Copiar lista (CSV)",
+        "copiedCsv": "Lista copiada",
+        "downloadCsv": "Descargar CSV",
+        "loadNotIssued": "Cargar no emitidos en el formulario",
+        "signInAgain": "Iniciar sesión de nuevo"
+      },
       "columns": {
         "recipient": "Destinatario",
         "status": "Estado",
         "details": "Detalle"
       },
       "counts": {
-        "issued": "{count} emitidas",
-        "issuedNoEmail": "{count} emitidas sin correo",
-        "notIssued": "{count} no emitidas",
-        "checkBeforeRetry": "{count} por comprobar antes de repetir"
+        "issuedOne": "{count} emitida",
+        "issuedOther": "{count} emitidas",
+        "issuedNoEmailOne": "{count} emitida sin correo",
+        "issuedNoEmailOther": "{count} emitidas sin correo",
+        "notIssuedOne": "{count} no emitida",
+        "notIssuedOther": "{count} no emitidas",
+        "checkBeforeRetryOne": "{count} por comprobar antes de repetir",
+        "checkBeforeRetryOther": "{count} por comprobar antes de repetir"
       },
       "status": {
         "issued": "Emitida",
@@ -338,6 +350,16 @@
         "notIssued": "No se creó ninguna credencial.",
         "checkCreatedUnfinished": "La credencial se creó, pero la emisión no terminó. Compruébala antes de volver a emitir.",
         "checkUnknown": "No se pudo confirmar si la credencial se creó. Compruébalo antes de volver a emitir."
+      },
+      "serverReasons": {
+        "invalidEmail": "El correo electrónico no es válido.",
+        "invalidRecipients": "La lista de destinatarios falta o no es válida.",
+        "missingAchievement": "Debes seleccionar una insignia.",
+        "achievementNotFound": "No se encontró la insignia seleccionada.",
+        "creatorNotFound": "No se encontró el perfil emisor de esta insignia.",
+        "forbidden": "No tienes permiso para emitir esta credencial.",
+        "unauthorized": "Tu sesión no es válida o caducó.",
+        "invalidExpirationDate": "La fecha de caducidad no es válida."
       },
       "summary": {
         "allIssuedTitle": "Credenciales emitidas",
@@ -355,10 +377,12 @@
       "requestError": {
         "notIssuedTitle": "No se emitió ninguna credencial",
         "notIssuedBody": "La solicitud se rechazó antes de crear credenciales. Corrige el problema e inténtalo de nuevo.",
+        "sessionExpiredTitle": "Sesión vencida — no se emitió ninguna credencial",
+        "sessionExpiredBody": "Vuelve a iniciar sesión para continuar. Se conservaron los datos del formulario para que puedas reintentar después.",
         "createdUnfinishedTitle": "Comprueba las credenciales antes de volver a emitir",
-        "createdUnfinishedBody": "Al menos una credencial se creó, pero la emisión no terminó. Verifica las credenciales existentes antes de repetir este lote.",
+        "createdUnfinishedBody": "Al menos una credencial se creó, pero la emisión no terminó. Verifica a las personas listadas abajo antes de repetir este lote.",
         "unknownTitle": "No se pudo confirmar la emisión — compruébala antes de repetir",
-        "unknownBody": "No se sabe si las credenciales se crearon. Comprueba las credenciales existentes antes de volver a emitir este lote."
+        "unknownBody": "No se sabe si las credenciales se crearon. Comprueba a las personas listadas abajo antes de volver a emitir este lote."
       }
     }
   },

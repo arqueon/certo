@@ -2,8 +2,15 @@ export type IssuanceRowStatus = 'issued' | 'issued_no_email' | 'not_issued' | 'c
 
 export type BatchSummaryTone = 'success' | 'warning' | 'caution' | 'error'
 
+export interface SubmittedRecipientSnapshot {
+  name?: string
+  email?: string
+  organization?: string
+  expirationDate?: string
+}
+
 export interface BatchIssueResultRow {
-  success?: boolean
+  success?: boolean | null
   recipient?: string
   error?: string
   credentialCreated?: boolean
@@ -22,6 +29,9 @@ export interface BatchIssueResultRow {
 
 export interface ClassifiedIssuanceRow {
   recipient: string
+  recipientName?: string
+  organization?: string
+  expirationDate?: string
   status: IssuanceRowStatus
   /** True when a non-success row reports that a credential was created before failing. */
   credentialCreated?: boolean
@@ -44,6 +54,7 @@ export interface ClassifiedRequestError {
   status: 'not_issued' | 'check_before_retry'
   credentialCreated?: boolean
   shouldClearInputs: boolean
+  requiresLogin?: boolean
   titleKey: string
   descriptionKey: string
   detail?: string
@@ -52,12 +63,21 @@ export interface ClassifiedRequestError {
 export interface ParsedBatchErrorPayload {
   credentialCreated?: boolean
   serverMessage?: string
+  /** True only when the response matches Strapi's 401/403/404 JSON error envelope. */
+  isStrapiPreCreationError: boolean
+}
+
+const STRAPI_PRE_CREATION_ERROR_NAMES: Record<number, string> = {
+  401: 'UnauthorizedError',
+  403: 'ForbiddenError',
+  404: 'NotFoundError',
 }
 
 export class BatchIssueRequestError extends Error {
   readonly httpStatus: number
   readonly credentialCreated?: boolean
   readonly serverMessage?: string
+  readonly isStrapiPreCreationError: boolean
 
   constructor(
     message: string,
@@ -65,6 +85,7 @@ export class BatchIssueRequestError extends Error {
       httpStatus: number
       credentialCreated?: boolean
       serverMessage?: string
+      isStrapiPreCreationError?: boolean
     },
   ) {
     super(message)
@@ -72,19 +93,38 @@ export class BatchIssueRequestError extends Error {
     this.httpStatus = options.httpStatus
     this.credentialCreated = options.credentialCreated
     this.serverMessage = options.serverMessage
+    this.isStrapiPreCreationError = options.isStrapiPreCreationError === true
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 /**
  * Safely parse a Strapi error response body from POST /api/credentials/batch-issue.
- * Preserves boolean `credentialCreated` (PR #54 / #55 contract) and the server message.
+ * Preserves boolean `credentialCreated` (PR #54 / #55 contract), the server message,
+ * and whether a 401/403/404 response matches Strapi's exact JSON error envelope
+ * (rejecting proxy HTML/plain-text/generic-JSON errors).
  */
-export function parseBatchIssueErrorPayload(rawBody: string): ParsedBatchErrorPayload {
+export function parseBatchIssueErrorPayload(
+  rawBody: string,
+  options?: { httpStatus?: number, contentType?: string | null },
+): ParsedBatchErrorPayload {
   if (!rawBody || !rawBody.trim()) {
-    return {}
+    return { isStrapiPreCreationError: false }
   }
+  const contentType = options?.contentType
+  const contentTypeRejectsJson = typeof contentType === 'string'
+    && contentType.trim().length > 0
+    && !/\bjson\b/i.test(contentType)
+
   try {
     const parsed = JSON.parse(rawBody) as Record<string, any>
+    if (!isPlainObject(parsed)) {
+      return { isStrapiPreCreationError: false }
+    }
+
     const rawCreated = parsed?.error?.details?.credentialCreated
       ?? parsed?.details?.credentialCreated
       ?? parsed?.credentialCreated
@@ -95,10 +135,29 @@ export function parseBatchIssueErrorPayload(rawBody: string): ParsedBatchErrorPa
       ? rawMessage.trim()
       : undefined
 
-    return { credentialCreated, serverMessage }
+    const expectedName = options?.httpStatus !== undefined
+      ? STRAPI_PRE_CREATION_ERROR_NAMES[options.httpStatus]
+      : undefined
+    const errObj = isPlainObject(parsed.error) ? parsed.error : null
+    const detailsObj = errObj && isPlainObject(errObj.details) ? errObj.details : null
+
+    const isStrapiPreCreationError = Boolean(
+      !contentTypeRejectsJson
+      && expectedName
+      && parsed.data === null
+      && errObj
+      && errObj.status === options?.httpStatus
+      && errObj.name === expectedName
+      && typeof errObj.message === 'string'
+      && errObj.message.trim().length > 0
+      && detailsObj
+      && detailsObj.credentialCreated !== true,
+    )
+
+    return { credentialCreated, serverMessage, isStrapiPreCreationError }
   }
   catch {
-    return {}
+    return { isStrapiPreCreationError: false }
   }
 }
 
@@ -113,21 +172,36 @@ export function parseBatchIssueErrorPayload(rawBody: string): ParsedBatchErrorPa
  */
 export function classifyBatchRow(
   row: BatchIssueResultRow,
-  fallbackRecipient = '',
+  fallback: string | SubmittedRecipientSnapshot = '',
 ): ClassifiedIssuanceRow {
+  const snapshot: SubmittedRecipientSnapshot = typeof fallback === 'string'
+    ? { email: fallback }
+    : (fallback || {})
+
   const recipient = (typeof row?.recipient === 'string' && row.recipient.trim())
     ? row.recipient.trim()
-    : fallbackRecipient.trim()
+    : (snapshot.email || '').trim()
+  const recipientName = (snapshot.name || '').trim() || undefined
+  const organization = (snapshot.organization || '').trim() || undefined
+  const expirationDate = (snapshot.expirationDate || '').trim() || undefined
+
+  const meta = {
+    ...(recipientName ? { recipientName } : {}),
+    ...(organization ? { organization } : {}),
+    ...(expirationDate ? { expirationDate } : {}),
+  }
 
   if (row?.success === true) {
     if (row.data?.notification?.sent === false) {
       return {
         recipient,
+        ...meta,
         status: 'issued_no_email',
       }
     }
     return {
       recipient,
+      ...meta,
       status: 'issued',
     }
   }
@@ -138,6 +212,7 @@ export function classifyBatchRow(
       : undefined
     return {
       recipient,
+      ...meta,
       status: 'not_issued',
       credentialCreated: false,
       errorReason,
@@ -146,9 +221,96 @@ export function classifyBatchRow(
 
   return {
     recipient,
+    ...meta,
     status: 'check_before_retry',
     credentialCreated: row?.credentialCreated === true ? true : undefined,
   }
+}
+
+/**
+ * Build per-recipient `check_before_retry` rows when a batch request ends with an
+ * uncertain outcome (offline, 500, 502, 504, 429, proxy 401/403/404, malformed 200)
+ * so the issuer never loses who was attempted and can copy/export their data.
+ */
+export function buildUncertainRows(
+  submittedRecipients: SubmittedRecipientSnapshot[],
+  credentialCreated?: boolean,
+): ClassifiedIssuanceRow[] {
+  if (!Array.isArray(submittedRecipients)) {
+    return []
+  }
+  return submittedRecipients.map((item) => {
+    const recipient = (item?.email || '').trim()
+    const recipientName = (item?.name || '').trim() || undefined
+    const organization = (item?.organization || '').trim() || undefined
+    const expirationDate = (item?.expirationDate || '').trim() || undefined
+    return {
+      recipient,
+      ...(recipientName ? { recipientName } : {}),
+      ...(organization ? { organization } : {}),
+      ...(expirationDate ? { expirationDate } : {}),
+      status: 'check_before_retry',
+      credentialCreated: credentialCreated === true ? true : undefined,
+    }
+  })
+}
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`
+  }
+  return value
+}
+
+/**
+ * Format classified rows back into the exact CSV schema accepted by pages/issue.vue
+ * (`name,email,organization,expirationDate`) so the user can copy or download them.
+ */
+export function formatRecipientsAsCsv(rows: ClassifiedIssuanceRow[]): string {
+  const header = 'name,email,organization,expirationDate'
+  const lines = rows.map(row => [
+    escapeCsvCell(row.recipientName || ''),
+    escapeCsvCell(row.recipient || ''),
+    escapeCsvCell(row.organization || ''),
+    escapeCsvCell(row.expirationDate || ''),
+  ].join(','))
+  return [header, ...lines].join('\n')
+}
+
+/**
+ * Map known English/backend validation & auth strings to i18n keys so users in any
+ * locale see translated reasons while unknown messages still fall back cleanly.
+ */
+export function translateServerReasonKey(reason?: string): string | null {
+  if (!reason || !reason.trim()) {
+    return null
+  }
+  const text = reason.trim()
+  if (/email must be a valid email|recipient email is invalid|valid email is required/i.test(text)) {
+    return 'issue.results.serverReasons.invalidEmail'
+  }
+  if (/missing or invalid recipients/i.test(text)) {
+    return 'issue.results.serverReasons.invalidRecipients'
+  }
+  if (/achievement id is required/i.test(text)) {
+    return 'issue.results.serverReasons.missingAchievement'
+  }
+  if (/achievement not found/i.test(text)) {
+    return 'issue.results.serverReasons.achievementNotFound'
+  }
+  if (/achievement creator not found/i.test(text)) {
+    return 'issue.results.serverReasons.creatorNotFound'
+  }
+  if (/only the owner of the issuer profile can issue|^forbidden$/i.test(text)) {
+    return 'issue.results.serverReasons.forbidden'
+  }
+  if (/missing or invalid credentials|invalid credentials|^unauthorized$/i.test(text)) {
+    return 'issue.results.serverReasons.unauthorized'
+  }
+  if (/expiration date/i.test(text)) {
+    return 'issue.results.serverReasons.invalidExpirationDate'
+  }
+  return null
 }
 
 /**
@@ -255,28 +417,42 @@ export function summarizeBatchResults(rows: ClassifiedIssuanceRow[]): BatchIssua
 /**
  * Classify a top-level request failure (non-2xx HTTP response, network error, or malformed 200).
  *
- * Contract (PR #54 / #55):
+ * Contract (PR #54 / #55 + proxy hardening):
  * - Retry is only known to be safe when:
  *   - HTTP 400 with `credentialCreated === false`, OR
- *   - HTTP 401, 403, or 404 (decided before anything is created).
- * - Any other answer (500 with `credentialCreated: true` or absent, other 4xx,
- *   5xx, network timeout, or unexpected payload) MUST ask the user to check
- *   existing credentials before repeating and MUST NOT claim "failed".
+ *   - HTTP 401, 403, or 404 carrying Strapi's verified JSON error envelope
+ *     (`isStrapiPreCreationError === true`, rejecting proxy/WAF/generic errors).
+ * - Any other answer (500 with `credentialCreated: true` or absent, proxy 401/403/404,
+ *   429, 502, 504, other 4xx/5xx, network timeout/offline, or unexpected payload)
+ *   MUST ask the user to check existing credentials before repeating, list the
+ *   attempted recipients, and MUST NOT claim "failed" or "not issued".
  */
 export function classifyBatchRequestError(error: unknown): ClassifiedRequestError {
   const errObj = (error && typeof error === 'object') ? error as Record<string, unknown> : {}
   const httpStatus = typeof errObj.httpStatus === 'number' ? errObj.httpStatus : undefined
   const credentialCreated = typeof errObj.credentialCreated === 'boolean' ? errObj.credentialCreated : undefined
+  const isStrapiPreCreationError = errObj.isStrapiPreCreationError === true
   const serverMessage = typeof errObj.serverMessage === 'string' && errObj.serverMessage.trim()
     ? errObj.serverMessage.trim()
     : undefined
 
+  const confirmedPreCreationAuthOrMissing = isStrapiPreCreationError
+    && (httpStatus === 401 || httpStatus === 403 || httpStatus === 404)
   const confirmedNotCreated = (httpStatus === 400 && credentialCreated === false)
-    || httpStatus === 401
-    || httpStatus === 403
-    || httpStatus === 404
+    || confirmedPreCreationAuthOrMissing
 
   if (confirmedNotCreated) {
+    if (httpStatus === 401) {
+      return {
+        status: 'not_issued',
+        credentialCreated: false,
+        shouldClearInputs: false,
+        requiresLogin: true,
+        titleKey: 'issue.results.requestError.sessionExpiredTitle',
+        descriptionKey: 'issue.results.requestError.sessionExpiredBody',
+        detail: serverMessage,
+      }
+    }
     return {
       status: 'not_issued',
       credentialCreated: false,

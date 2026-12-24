@@ -306,16 +306,28 @@
       "caption": "Résultat de l'émission par destinataire",
       "dismiss": "Fermer",
       "unknownRecipient": "Destinataire #{index}",
+      "metaExpires": "Expire le {date}",
+      "actions": {
+        "copyCsv": "Copier la liste (CSV)",
+        "copiedCsv": "Liste copiée",
+        "downloadCsv": "Télécharger le CSV",
+        "loadNotIssued": "Recharger les non émis dans le formulaire",
+        "signInAgain": "Se reconnecter"
+      },
       "columns": {
         "recipient": "Destinataire",
         "status": "Statut",
         "details": "Détails"
       },
       "counts": {
-        "issued": "{count} émis",
-        "issuedNoEmail": "{count} émis sans e-mail",
-        "notIssued": "{count} non émis",
-        "checkBeforeRetry": "{count} à vérifier avant de réessayer"
+        "issuedOne": "{count} justificatif émis",
+        "issuedOther": "{count} justificatifs émis",
+        "issuedNoEmailOne": "{count} justificatif émis sans e-mail",
+        "issuedNoEmailOther": "{count} justificatifs émis sans e-mail",
+        "notIssuedOne": "{count} justificatif non émis",
+        "notIssuedOther": "{count} justificatifs non émis",
+        "checkBeforeRetryOne": "{count} à vérifier avant de réessayer",
+        "checkBeforeRetryOther": "{count} à vérifier avant de réessayer"
       },
       "status": {
         "issued": "Émis",
@@ -329,6 +341,16 @@
         "notIssued": "Aucun justificatif n'a été créé.",
         "checkCreatedUnfinished": "Le justificatif a été créé, mais son émission ne s'est pas terminée. Vérifiez-le avant de réémettre.",
         "checkUnknown": "Impossible de confirmer si le justificatif a été créé. Vérifiez avant de réémettre."
+      },
+      "serverReasons": {
+        "invalidEmail": "Adresse e-mail invalide.",
+        "invalidRecipients": "La liste des destinataires est absente ou invalide.",
+        "missingAchievement": "La sélection d'un badge est obligatoire.",
+        "achievementNotFound": "Le badge sélectionné est introuvable.",
+        "creatorNotFound": "Le profil émetteur de ce badge est introuvable.",
+        "forbidden": "Vous n'avez pas l'autorisation d'émettre ce justificatif.",
+        "unauthorized": "Votre session n'est pas valide ou a expiré.",
+        "invalidExpirationDate": "Date d'expiration invalide."
       },
       "summary": {
         "allIssuedTitle": "Justificatifs émis",
@@ -346,10 +368,12 @@
       "requestError": {
         "notIssuedTitle": "Aucun justificatif n'a été émis",
         "notIssuedBody": "La requête a été rejetée avant la création d'un justificatif. Corrigez le problème et réessayez.",
+        "sessionExpiredTitle": "Session expirée — aucun justificatif n'a été émis",
+        "sessionExpiredBody": "Reconnectez-vous pour continuer. Vos données ont été conservées pour réessayer ensuite.",
         "createdUnfinishedTitle": "Vérifiez les justificatifs avant de réémettre",
-        "createdUnfinishedBody": "Au moins un justificatif a été créé, mais l'émission ne s'est pas terminée. Vérifiez les justificatifs existants avant de répéter ce lot.",
+        "createdUnfinishedBody": "Au moins un justificatif a été créé, mais l'émission ne s'est pas terminée. Vérifiez les destinataires listés ci-dessous avant de répéter ce lot.",
         "unknownTitle": "L'émission n'a pas pu être confirmée — vérifiez avant de réessayer",
-        "unknownBody": "On ignore si les justificatifs ont été créés. Vérifiez les justificatifs existants avant de réémettre ce lot."
+        "unknownBody": "On ignore si les justificatifs ont été créés. Vérifiez les destinataires listés ci-dessous avant de réémettre ce lot."
       }
     }
   },

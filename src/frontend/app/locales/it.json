@@ -306,16 +306,28 @@
       "caption": "Esito dell'emissione per destinatario",
       "dismiss": "Chiudi",
       "unknownRecipient": "Destinatario #{index}",
+      "metaExpires": "Scade il {date}",
+      "actions": {
+        "copyCsv": "Copia elenco (CSV)",
+        "copiedCsv": "Elenco copiato",
+        "downloadCsv": "Scarica CSV",
+        "loadNotIssued": "Carica non emesse nel modulo",
+        "signInAgain": "Accedi di nuovo"
+      },
       "columns": {
         "recipient": "Destinatario",
         "status": "Stato",
         "details": "Dettagli"
       },
       "counts": {
-        "issued": "{count} emesse",
-        "issuedNoEmail": "{count} emesse senza e-mail",
-        "notIssued": "{count} non emesse",
-        "checkBeforeRetry": "{count} da verificare prima di ripetere"
+        "issuedOne": "{count} emessa",
+        "issuedOther": "{count} emesse",
+        "issuedNoEmailOne": "{count} emessa senza e-mail",
+        "issuedNoEmailOther": "{count} emesse senza e-mail",
+        "notIssuedOne": "{count} non emessa",
+        "notIssuedOther": "{count} non emesse",
+        "checkBeforeRetryOne": "{count} da verificare prima di ripetere",
+        "checkBeforeRetryOther": "{count} da verificare prima di ripetere"
       },
       "status": {
         "issued": "Emessa",
@@ -329,6 +341,16 @@
         "notIssued": "Nessuna credenziale è stata creata.",
         "checkCreatedUnfinished": "La credenziale è stata creata, ma l'emissione non è terminata. Verificala prima di emetterla di nuovo.",
         "checkUnknown": "Non è stato possibile confermare se la credenziale sia stata creata. Verifica prima di emetterla di nuovo."
+      },
+      "serverReasons": {
+        "invalidEmail": "Indirizzo e-mail non valido.",
+        "invalidRecipients": "L'elenco dei destinatari manca o non è valido.",
+        "missingAchievement": "È necessario selezionare un badge.",
+        "achievementNotFound": "Il badge selezionato non è stato trovato.",
+        "creatorNotFound": "Profilo emittente del badge non trovato.",
+        "forbidden": "Non hai il permesso di emettere questa credenziale.",
+        "unauthorized": "La tua sessione non è valida o è scaduta.",
+        "invalidExpirationDate": "Data di scadenza non valida."
       },
       "summary": {
         "allIssuedTitle": "Credenziali emesse",
@@ -346,10 +368,12 @@
       "requestError": {
         "notIssuedTitle": "Nessuna credenziale emessa",
         "notIssuedBody": "La richiesta è stata rifiutata prima di creare credenziali. Correggi il problema e riprova.",
+        "sessionExpiredTitle": "Sessione scaduta — nessuna credenziale emessa",
+        "sessionExpiredBody": "Accedi di nuovo per continuare. I dati del modulo sono stati mantenuti per riprovare dopo l'accesso.",
         "createdUnfinishedTitle": "Verifica le credenziali prima di emettere di nuovo",
-        "createdUnfinishedBody": "Almeno una credenziale è stata creata, ma l'emissione non è terminata. Controlla le credenziali esistenti prima di ripetere questo lotto.",
+        "createdUnfinishedBody": "Almeno una credenziale è stata creata, ma l'emissione non è terminata. Controlla i destinatari elencati qui sotto prima di ripetere questo lotto.",
         "unknownTitle": "Impossibile confermare l'emissione — verifica prima di ripetere",
-        "unknownBody": "Non è noto se le credenziali siano state create. Controlla le credenziali esistenti prima di emettere di nuovo questo lotto."
+        "unknownBody": "Non è noto se le credenziali siano state create. Controlla i destinatari elencati qui sotto prima di emettere di nuovo questo lotto."
       }
     }
   },

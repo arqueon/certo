@@ -315,16 +315,28 @@
       "caption": "Issuance outcome per recipient",
       "dismiss": "Dismiss",
       "unknownRecipient": "Recipient #{index}",
+      "metaExpires": "Expires {date}",
+      "actions": {
+        "copyCsv": "Copy list (CSV)",
+        "copiedCsv": "List copied",
+        "downloadCsv": "Download CSV",
+        "loadNotIssued": "Load not issued into form",
+        "signInAgain": "Sign in again"
+      },
       "columns": {
         "recipient": "Recipient",
         "status": "Status",
         "details": "Details"
       },
       "counts": {
-        "issued": "{count} issued",
-        "issuedNoEmail": "{count} issued without email",
-        "notIssued": "{count} not issued",
-        "checkBeforeRetry": "{count} to check before retrying"
+        "issuedOne": "{count} issued",
+        "issuedOther": "{count} issued",
+        "issuedNoEmailOne": "{count} issued without email",
+        "issuedNoEmailOther": "{count} issued without email",
+        "notIssuedOne": "{count} not issued",
+        "notIssuedOther": "{count} not issued",
+        "checkBeforeRetryOne": "{count} to check before retrying",
+        "checkBeforeRetryOther": "{count} to check before retrying"
       },
       "status": {
         "issued": "Issued",
@@ -338,6 +350,16 @@
         "notIssued": "No credential was created.",
         "checkCreatedUnfinished": "The credential was created, but issuance did not finish. Check it before issuing again.",
         "checkUnknown": "Could not confirm whether the credential was created. Check before issuing again."
+      },
+      "serverReasons": {
+        "invalidEmail": "Invalid email address.",
+        "invalidRecipients": "Recipient list is missing or invalid.",
+        "missingAchievement": "Badge selection is required.",
+        "achievementNotFound": "Selected badge was not found.",
+        "creatorNotFound": "Issuer profile for this badge was not found.",
+        "forbidden": "You do not have permission to issue this credential.",
+        "unauthorized": "Your session is not valid or has expired.",
+        "invalidExpirationDate": "Invalid expiration date."
       },
       "summary": {
         "allIssuedTitle": "Credentials issued",
@@ -355,10 +377,12 @@
       "requestError": {
         "notIssuedTitle": "No credentials were issued",
         "notIssuedBody": "The request was rejected before creating any credential. Fix the issue and try again.",
+        "sessionExpiredTitle": "Session expired — no credentials were issued",
+        "sessionExpiredBody": "Sign in again to continue. Your form data was kept so you can retry after signing in.",
         "createdUnfinishedTitle": "Check credentials before issuing again",
-        "createdUnfinishedBody": "At least one credential was created, but issuance did not finish. Verify existing credentials before repeating this batch.",
+        "createdUnfinishedBody": "At least one credential was created, but issuance did not finish. Verify the recipients listed below before repeating this batch.",
         "unknownTitle": "Issuance could not be confirmed — check before retrying",
-        "unknownBody": "It is not known whether credentials were created. Check existing credentials before issuing this batch again."
+        "unknownBody": "It is not known whether credentials were created. Check the recipients listed below before issuing this batch again."
       }
     }
   },

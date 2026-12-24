@@ -306,16 +306,28 @@
       "caption": "Ausstellungsergebnis je Empfänger",
       "dismiss": "Schließen",
       "unknownRecipient": "Empfänger #{index}",
+      "metaExpires": "Gültig bis {date}",
+      "actions": {
+        "copyCsv": "Liste kopieren (CSV)",
+        "copiedCsv": "Liste kopiert",
+        "downloadCsv": "CSV herunterladen",
+        "loadNotIssued": "Nicht ausgestellte ins Formular laden",
+        "signInAgain": "Erneut anmelden"
+      },
       "columns": {
         "recipient": "Empfänger",
         "status": "Status",
         "details": "Details"
       },
       "counts": {
-        "issued": "{count} ausgestellt",
-        "issuedNoEmail": "{count} ohne E-Mail ausgestellt",
-        "notIssued": "{count} nicht ausgestellt",
-        "checkBeforeRetry": "{count} vor Wiederholung prüfen"
+        "issuedOne": "{count} ausgestellt",
+        "issuedOther": "{count} ausgestellt",
+        "issuedNoEmailOne": "{count} ohne E-Mail ausgestellt",
+        "issuedNoEmailOther": "{count} ohne E-Mail ausgestellt",
+        "notIssuedOne": "{count} nicht ausgestellt",
+        "notIssuedOther": "{count} nicht ausgestellt",
+        "checkBeforeRetryOne": "{count} vor Wiederholung prüfen",
+        "checkBeforeRetryOther": "{count} vor Wiederholung prüfen"
       },
       "status": {
         "issued": "Ausgestellt",
@@ -329,6 +341,16 @@
         "notIssued": "Es wurde kein Nachweis erstellt.",
         "checkCreatedUnfinished": "Der Nachweis wurde erstellt, aber die Ausstellung wurde nicht abgeschlossen. Prüfen Sie ihn vor einer erneuten Ausstellung.",
         "checkUnknown": "Es konnte nicht bestätigt werden, ob der Nachweis erstellt wurde. Prüfen Sie dies vor einer erneuten Ausstellung."
+      },
+      "serverReasons": {
+        "invalidEmail": "Ungültige E-Mail-Adresse.",
+        "invalidRecipients": "Die Empfängerliste fehlt oder ist ungültig.",
+        "missingAchievement": "Bitte wählen Sie ein Badge aus.",
+        "achievementNotFound": "Das ausgewählte Badge wurde nicht gefunden.",
+        "creatorNotFound": "Das Ausstellerprofil für dieses Badge wurde nicht gefunden.",
+        "forbidden": "Sie haben keine Berechtigung, diesen Nachweis auszustellen.",
+        "unauthorized": "Ihre Sitzung ist ungültig oder abgelaufen.",
+        "invalidExpirationDate": "Ungültiges Ablaufdatum."
       },
       "summary": {
         "allIssuedTitle": "Nachweise ausgestellt",
@@ -346,10 +368,12 @@
       "requestError": {
         "notIssuedTitle": "Keine Nachweise ausgestellt",
         "notIssuedBody": "Die Anfrage wurde abgewiesen, bevor ein Nachweis erstellt wurde. Beheben Sie das Problem und versuchen Sie es erneut.",
+        "sessionExpiredTitle": "Sitzung abgelaufen — keine Nachweise ausgestellt",
+        "sessionExpiredBody": "Melden Sie sich erneut an, um fortzufahren. Ihre Formulareingaben wurden beibehalten.",
         "createdUnfinishedTitle": "Nachweise vor erneuter Ausstellung prüfen",
-        "createdUnfinishedBody": "Mindestens ein Nachweis wurde erstellt, aber die Ausstellung wurde nicht abgeschlossen. Prüfen Sie vorhandene Nachweise, bevor Sie diesen Stapel wiederholen.",
+        "createdUnfinishedBody": "Mindestens ein Nachweis wurde erstellt, aber die Ausstellung wurde nicht abgeschlossen. Prüfen Sie die unten aufgeführten Empfänger, bevor Sie diesen Stapel wiederholen.",
         "unknownTitle": "Ausstellung konnte nicht bestätigt werden — vor Wiederholung prüfen",
-        "unknownBody": "Es ist unklar, ob Nachweise erstellt wurden. Prüfen Sie vorhandene Nachweise, bevor Sie diesen Stapel erneut ausstellen."
+        "unknownBody": "Es ist unklar, ob Nachweise erstellt wurden. Prüfen Sie die unten aufgeführten Empfänger, bevor Sie diesen Stapel erneut ausstellen."
       }
     }
   },

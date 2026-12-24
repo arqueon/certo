@@ -7,14 +7,17 @@ import itLocale from '../../locales/it.json'
 import pt from '../../locales/pt.json'
 import {
   BatchIssueRequestError,
+  buildUncertainRows,
   classifyBatchRequestError,
   classifyBatchRow,
+  formatRecipientsAsCsv,
   hasSubmittableRecipients,
   parseBatchIssueErrorPayload,
   summarizeBatchResults,
+  translateServerReasonKey,
 } from '../issuance-results'
 
-describe('issuance-results classification & contract (PR #54/#55)', () => {
+describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
   describe('classifyBatchRow', () => {
     it('classifies a fully issued row with notification sent', () => {
       const row = classifyBatchRow({
@@ -97,12 +100,71 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
       })
     })
 
-    it('uses fallback recipient when backend omits recipient email', () => {
+    it('classifies rows missing success (undefined or null) as check_before_retry, never issued', () => {
+      expect(classifyBatchRow({ recipient: 'omitted@example.test' }).status).toBe('check_before_retry')
+      expect(classifyBatchRow({ success: null, recipient: 'null@example.test' }).status).toBe('check_before_retry')
+    })
+
+    it('preserves snapshot metadata (name, organization, expirationDate) and fallback email', () => {
       const row = classifyBatchRow(
-        { success: false, credentialCreated: false, error: 'Invalid email' },
-        'fallback@example.test',
+        { success: false, credentialCreated: false, error: 'email must be a valid email' },
+        {
+          name: 'Marta Prueba',
+          email: 'fallback@example.test',
+          organization: 'Org Demo',
+          expirationDate: '2028-12-31',
+        },
       )
-      expect(row.recipient).toBe('fallback@example.test')
+      expect(row).toEqual({
+        recipient: 'fallback@example.test',
+        recipientName: 'Marta Prueba',
+        organization: 'Org Demo',
+        expirationDate: '2028-12-31',
+        status: 'not_issued',
+        credentialCreated: false,
+        errorReason: 'email must be a valid email',
+      })
+    })
+  })
+
+  describe('buildUncertainRows & formatRecipientsAsCsv', () => {
+    it('builds check_before_retry rows preserving all recipient fields', () => {
+      const rows = buildUncertainRows([
+        {
+          name: 'Ana, Prueba',
+          email: 'ana@example.test',
+          organization: 'Org "A"',
+          expirationDate: '2028-01-15',
+        },
+        {
+          name: 'Luis',
+          email: 'luis@example.test',
+        },
+      ], true)
+
+      expect(rows).toEqual([
+        {
+          recipient: 'ana@example.test',
+          recipientName: 'Ana, Prueba',
+          organization: 'Org "A"',
+          expirationDate: '2028-01-15',
+          status: 'check_before_retry',
+          credentialCreated: true,
+        },
+        {
+          recipient: 'luis@example.test',
+          recipientName: 'Luis',
+          status: 'check_before_retry',
+          credentialCreated: true,
+        },
+      ])
+
+      const csv = formatRecipientsAsCsv(rows)
+      expect(csv).toBe([
+        'name,email,organization,expirationDate',
+        '"Ana, Prueba",ana@example.test,"Org ""A""",2028-01-15',
+        'Luis,luis@example.test,,',
+      ].join('\n'))
     })
   })
 
@@ -206,14 +268,60 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
         data: null,
         error: {
           status: 500,
+          name: 'InternalServerError',
           message: 'The credential was created but its issuance did not finish.',
           details: { credentialCreated: true },
         },
-      }))
+      }), { httpStatus: 500, contentType: 'application/json; charset=utf-8' })
       expect(parsed).toEqual({
         credentialCreated: true,
         serverMessage: 'The credential was created but its issuance did not finish.',
+        isStrapiPreCreationError: false,
       })
+    })
+
+    it.each([
+      [401, 'UnauthorizedError', 'Missing or invalid credentials'],
+      [403, 'ForbiddenError', 'Only the owner of the issuer profile can issue this achievement'],
+      [404, 'NotFoundError', 'Achievement not found'],
+    ])('recognizes genuine Strapi %i (%s) JSON error envelope', (httpStatus, name, message) => {
+      const parsed = parseBatchIssueErrorPayload(JSON.stringify({
+        data: null,
+        error: { status: httpStatus, name, message, details: {} },
+      }), { httpStatus, contentType: 'application/json; charset=utf-8' })
+      expect(parsed.isStrapiPreCreationError).toBe(true)
+      expect(parsed.serverMessage).toBe(message)
+    })
+
+    it('rejects proxy/non-Strapi 401/403/404 payloads (HTML, plain text, generic JSON, mismatched status/name)', () => {
+      // HTML proxy 401
+      expect(parseBatchIssueErrorPayload('<html>401 Unauthorized</html>', {
+        httpStatus: 401,
+        contentType: 'text/html',
+      }).isStrapiPreCreationError).toBe(false)
+
+      // Generic JSON 403 from proxy/WAF
+      expect(parseBatchIssueErrorPayload(JSON.stringify({ error: 'Forbidden' }), {
+        httpStatus: 403,
+        contentType: 'application/json',
+      }).isStrapiPreCreationError).toBe(false)
+
+      // Mismatched status/name
+      expect(parseBatchIssueErrorPayload(JSON.stringify({
+        data: null,
+        error: { status: 404, name: 'UnauthorizedError', message: 'Mismatch', details: {} },
+      }), { httpStatus: 404, contentType: 'application/json' }).isStrapiPreCreationError).toBe(false)
+
+      // Non-JSON content-type even with JSON text
+      expect(parseBatchIssueErrorPayload(JSON.stringify({
+        data: null,
+        error: { status: 401, name: 'UnauthorizedError', message: 'Bad', details: {} },
+      }), { httpStatus: 401, contentType: 'text/plain' }).isStrapiPreCreationError).toBe(false)
+
+      // Missing data: null
+      expect(parseBatchIssueErrorPayload(JSON.stringify({
+        error: { status: 403, name: 'ForbiddenError', message: 'Forbidden', details: {} },
+      }), { httpStatus: 403, contentType: 'application/json' }).isStrapiPreCreationError).toBe(false)
     })
 
     it('ignores non-boolean credentialCreated values', () => {
@@ -223,12 +331,17 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
       expect(parsed).toEqual({
         credentialCreated: undefined,
         serverMessage: 'Bad',
+        isStrapiPreCreationError: false,
       })
     })
 
-    it('returns empty object on non-JSON proxy error responses', () => {
-      expect(parseBatchIssueErrorPayload('<html>502 Bad Gateway</html>')).toEqual({})
-      expect(parseBatchIssueErrorPayload('')).toEqual({})
+    it('returns safe default on non-JSON proxy error responses', () => {
+      expect(parseBatchIssueErrorPayload('<html>502 Bad Gateway</html>')).toEqual({
+        isStrapiPreCreationError: false,
+      })
+      expect(parseBatchIssueErrorPayload('')).toEqual({
+        isStrapiPreCreationError: false,
+      })
     })
   })
 
@@ -260,15 +373,63 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
       expect(classified.shouldClearInputs).toBe(true)
     })
 
-    it.each([401, 403, 404])('marks HTTP %i as not_issued (decided before creation)', (httpStatus) => {
+    it('marks verified Strapi 401 as not_issued with requiresLogin and sessionExpired copy', () => {
+      const err = new BatchIssueRequestError('401', {
+        httpStatus: 401,
+        serverMessage: 'Missing or invalid credentials',
+        isStrapiPreCreationError: true,
+      })
+      expect(classifyBatchRequestError(err)).toEqual({
+        status: 'not_issued',
+        credentialCreated: false,
+        shouldClearInputs: false,
+        requiresLogin: true,
+        titleKey: 'issue.results.requestError.sessionExpiredTitle',
+        descriptionKey: 'issue.results.requestError.sessionExpiredBody',
+        detail: 'Missing or invalid credentials',
+      })
+    })
+
+    it.each([403, 404])('marks verified Strapi %i as not_issued (decided before creation)', (httpStatus) => {
       const err = new BatchIssueRequestError(`${httpStatus}`, {
         httpStatus,
         serverMessage: 'Rejected before creation',
+        isStrapiPreCreationError: true,
       })
       const classified = classifyBatchRequestError(err)
       expect(classified.status).toBe('not_issued')
       expect(classified.shouldClearInputs).toBe(false)
       expect(classified.detail).toBe('Rejected before creation')
+    })
+
+    it.each([401, 403, 404])('marks unverified/proxy %i as check_before_retry and clears inputs', (httpStatus) => {
+      const err = new BatchIssueRequestError(`${httpStatus}`, {
+        httpStatus,
+        isStrapiPreCreationError: false,
+      })
+      const classified = classifyBatchRequestError(err)
+      expect(classified.status).toBe('check_before_retry')
+      expect(classified.shouldClearInputs).toBe(true)
+    })
+
+    it.each([429, 502, 504])('marks proxy/gateway HTTP %i as check_before_retry and clears inputs', (httpStatus) => {
+      const err = new BatchIssueRequestError(`${httpStatus}`, {
+        httpStatus,
+        isStrapiPreCreationError: false,
+      })
+      const classified = classifyBatchRequestError(err)
+      expect(classified.status).toBe('check_before_retry')
+      expect(classified.shouldClearInputs).toBe(true)
+    })
+
+    it('marks HTTP 500 even with credentialCreated: false as check_before_retry (only 400 qualifies)', () => {
+      const err = new BatchIssueRequestError('500', {
+        httpStatus: 500,
+        credentialCreated: false,
+      })
+      const classified = classifyBatchRequestError(err)
+      expect(classified.status).toBe('check_before_retry')
+      expect(classified.shouldClearInputs).toBe(true)
     })
 
     it('marks HTTP 500 with credentialCreated: true as check_before_retry (unfinished) and clears inputs', () => {
@@ -300,7 +461,7 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
       })
     })
 
-    it('marks network errors / timeouts as check_before_retry and clears inputs', () => {
+    it('marks network errors / offline / timeouts as check_before_retry and clears inputs', () => {
       const classified = classifyBatchRequestError(new TypeError('Failed to fetch'))
       expect(classified).toEqual({
         status: 'check_before_retry',
@@ -319,9 +480,24 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
       expect(hasSubmittableRecipients([{ name: '   ', email: '  ' }])).toBe(false)
     })
 
-    it('returns true when at least one recipient has name or email', () => {
+    it('returns true when at least one recipient has name or email even if another row is blank', () => {
       expect(hasSubmittableRecipients([{ name: '', email: 'ana@example.test' }])).toBe(true)
       expect(hasSubmittableRecipients([{ name: 'Ana', email: '' }])).toBe(true)
+      expect(hasSubmittableRecipients([
+        { name: 'Ana', email: 'ana@example.test' },
+        { name: '', email: '' },
+      ])).toBe(true)
+    })
+  })
+
+  describe('translateServerReasonKey', () => {
+    it('maps known backend validation and auth reasons to i18n keys', () => {
+      expect(translateServerReasonKey('email must be a valid email')).toBe('issue.results.serverReasons.invalidEmail')
+      expect(translateServerReasonKey('Recipient email is invalid')).toBe('issue.results.serverReasons.invalidEmail')
+      expect(translateServerReasonKey('Missing or invalid credentials')).toBe('issue.results.serverReasons.unauthorized')
+      expect(translateServerReasonKey('Only the owner of the issuer profile can issue this achievement')).toBe('issue.results.serverReasons.forbidden')
+      expect(translateServerReasonKey('Achievement not found')).toBe('issue.results.serverReasons.achievementNotFound')
+      expect(translateServerReasonKey('Something custom from backend')).toBeNull()
     })
   })
 
@@ -351,11 +527,24 @@ describe('issuance-results classification & contract (PR #54/#55)', () => {
 
     it('defines every issue.results key across all 6 locales', () => {
       const expectedKeys = collectLeafKeys(en.issue.results)
-      expect(expectedKeys.length).toBeGreaterThanOrEqual(20)
+      expect(expectedKeys.length).toBeGreaterThanOrEqual(40)
       for (const [code, messages] of Object.entries(allLocales)) {
         const keys = collectLeafKeys(messages.issue.results)
         expect(keys, `locale ${code}`).toEqual(expectedKeys)
       }
+    })
+
+    it('uses proper singular vs plural forms in es, pt, it, fr', () => {
+      expect(es.issue.results.counts.issuedOne).toBe('{count} emitida')
+      expect(es.issue.results.counts.issuedOther).toBe('{count} emitidas')
+      expect(es.issue.results.counts.notIssuedOne).toBe('{count} no emitida')
+      expect(es.issue.results.counts.notIssuedOther).toBe('{count} no emitidas')
+      expect(pt.issue.results.counts.issuedOne).toBe('{count} emitida')
+      expect(pt.issue.results.counts.issuedOther).toBe('{count} emitidas')
+      expect(itLocale.issue.results.counts.issuedOne).toBe('{count} emessa')
+      expect(itLocale.issue.results.counts.issuedOther).toBe('{count} emesse')
+      expect(fr.issue.results.counts.issuedOne).toBe('{count} justificatif émis')
+      expect(fr.issue.results.counts.issuedOther).toBe('{count} justificatifs émis')
     })
 
     it('explicitly warns not to re-issue when email fails (en & es)', () => {

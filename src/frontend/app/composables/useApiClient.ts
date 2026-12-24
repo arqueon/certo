@@ -228,7 +228,11 @@ export default () => {
 
       if (!response.ok) {
         const errorText = await response.text()
-        const { credentialCreated, serverMessage } = parseBatchIssueErrorPayload(errorText)
+        const contentType = response.headers?.get?.('content-type') ?? null
+        const { credentialCreated, serverMessage, isStrapiPreCreationError } = parseBatchIssueErrorPayload(
+          errorText,
+          { httpStatus: response.status, contentType },
+        )
         console.error('Failed to issue badges:', {
           status: response.status,
           statusText: response.statusText,
@@ -240,6 +244,7 @@ export default () => {
             httpStatus: response.status,
             credentialCreated,
             serverMessage,
+            isStrapiPreCreationError,
           },
         )
       }
