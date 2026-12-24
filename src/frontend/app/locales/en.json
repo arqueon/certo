@@ -317,17 +317,16 @@
       "unknownRecipient": "Recipient #{index}",
       "metaExpires": "Expires {date}",
       "actions": {
-        "downloadNotIssuedCsv": "Download not issued (CSV)",
         "loadNotIssued": "Load not issued into form",
         "copyCheckList": "Copy list to check",
         "copiedCheckList": "Check list copied",
-        "downloadCheckList": "Download list to check (CSV)",
         "signInAgain": "Sign in again"
       },
-      "csvErrors": {
-        "checkListNotImportable": "This file is a review list of credentials to check, not an importable batch. Check existing credentials before issuing again.",
-        "emptyOrInvalid": "CSV file is empty or invalid. Include name and email columns and try again."
+      "guidance": {
+        "notIssued": "Not issued: load them into the form to fix and send only those rows.",
+        "checkBeforeRetry": "To check: copy this reference list and verify existing credentials before issuing again."
       },
+      "checkListHeader": "Check before retrying (reference list — do not import as a batch)",
       "columns": {
         "recipient": "Recipient",
         "status": "Status",

@@ -308,17 +308,16 @@
       "unknownRecipient": "Destinataire #{index}",
       "metaExpires": "Expire le {date}",
       "actions": {
-        "downloadNotIssuedCsv": "Télécharger les non émis (CSV)",
         "loadNotIssued": "Recharger les non émis dans le formulaire",
         "copyCheckList": "Copier la liste à vérifier",
         "copiedCheckList": "Liste à vérifier copiée",
-        "downloadCheckList": "Télécharger la liste à vérifier (CSV)",
         "signInAgain": "Se reconnecter"
       },
-      "csvErrors": {
-        "checkListNotImportable": "Ce fichier est une liste de justificatifs à vérifier, pas un lot importable. Vérifiez les justificatifs existants avant de réémettre.",
-        "emptyOrInvalid": "Le fichier CSV est vide ou invalide. Incluez les colonnes name et email et réessayez."
+      "guidance": {
+        "notIssued": "Non émis : rechargez-les dans le formulaire pour corriger et renvoyer uniquement ces lignes.",
+        "checkBeforeRetry": "À vérifier : copiez cette liste de référence et vérifiez les justificatifs existants avant de réémettre."
       },
+      "checkListHeader": "Vérifier avant de réessayer (liste de référence — ne pas importer comme lot)",
       "columns": {
         "recipient": "Destinataire",
         "status": "Statut",

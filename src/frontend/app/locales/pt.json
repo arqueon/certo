@@ -308,17 +308,16 @@
       "unknownRecipient": "Destinatário #{index}",
       "metaExpires": "Expira em {date}",
       "actions": {
-        "downloadNotIssuedCsv": "Baixar não emitidas (CSV)",
         "loadNotIssued": "Carregar não emitidas no formulário",
         "copyCheckList": "Copiar lista para verificar",
         "copiedCheckList": "Lista para verificar copiada",
-        "downloadCheckList": "Baixar lista para verificar (CSV)",
         "signInAgain": "Entrar novamente"
       },
-      "csvErrors": {
-        "checkListNotImportable": "Este arquivo é uma lista de credenciais para verificar, não um lote importável. Verifique as credenciais existentes antes de emitir novamente.",
-        "emptyOrInvalid": "O arquivo CSV está vazio ou inválido. Inclua as colunas name e email e tente novamente."
+      "guidance": {
+        "notIssued": "Não emitidas: carregue no formulário para corrigir e enviar apenas essas linhas.",
+        "checkBeforeRetry": "Para verificar: copie esta lista de referência e verifique as credenciais existentes antes de emitir novamente."
       },
+      "checkListHeader": "Verificar antes de repetir (lista de referência — não importar como lote)",
       "columns": {
         "recipient": "Destinatário",
         "status": "Status",

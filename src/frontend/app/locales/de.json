@@ -308,17 +308,16 @@
       "unknownRecipient": "Empfänger #{index}",
       "metaExpires": "Gültig bis {date}",
       "actions": {
-        "downloadNotIssuedCsv": "Nicht ausgestellte laden (CSV)",
         "loadNotIssued": "Nicht ausgestellte ins Formular laden",
         "copyCheckList": "Prüfliste kopieren",
         "copiedCheckList": "Prüfliste kopiert",
-        "downloadCheckList": "Prüfliste herunterladen (CSV)",
         "signInAgain": "Erneut anmelden"
       },
-      "csvErrors": {
-        "checkListNotImportable": "Diese Datei ist eine Prüfliste und kein importierbarer Stapel. Prüfen Sie vorhandene Nachweise vor einer erneuten Ausstellung.",
-        "emptyOrInvalid": "Die CSV-Datei ist leer oder ungültig. Fügen Sie die Spalten name und email hinzu und versuchen Sie es erneut."
+      "guidance": {
+        "notIssued": "Nicht ausgestellt: Ins Formular laden, korrigieren und nur diese Zeilen senden.",
+        "checkBeforeRetry": "Zu prüfen: Kopieren Sie diese Referenzliste und prüfen Sie vorhandene Nachweise vor einer erneuten Ausstellung."
       },
+      "checkListHeader": "Vor Wiederholung prüfen (Referenzliste — nicht als Stapel importieren)",
       "columns": {
         "recipient": "Empfänger",
         "status": "Status",

@@ -11,15 +11,11 @@ import {
   classifyBatchRequestError,
   classifyBatchRow,
   extractNotIssuedRecipients,
-  formatCheckBeforeRetryCsv,
-  formatNotIssuedCsv,
+  formatCheckBeforeRetryText,
   hasSubmittableRecipients,
-  neutralizeSpreadsheetCell,
   parseBatchIssueErrorPayload,
-  parseRecipientsCsv,
   summarizeBatchResults,
   translateServerReasonKey,
-  unneutralizeSpreadsheetCell,
 } from '../issuance-results'
 
 describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
@@ -132,7 +128,7 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
     })
   })
 
-  describe('buildUncertainRows, safe CSV exports, formula neutralization & RFC 4180 round-trip', () => {
+  describe('buildUncertainRows, extractNotIssuedRecipients & plain-text check list', () => {
     const mixedBatch = [
       {
         recipient: 'issued@example.test',
@@ -149,40 +145,40 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
       },
       {
         recipient: 'marta@example.test',
-        recipientName: 'Pérez, Marta "Nani"\nGrupo Ñ',
-        organization: '=HYPERLINK("https://evil.test","Univ Ñandú")',
+        recipientName: 'Pérez, Marta "Nani"',
+        organization: 'Univ Ñandú',
         expirationDate: '2028-12-31',
         status: 'not_issued' as const,
         credentialCreated: false,
         errorReason: 'email must be a valid email',
       },
       {
-        recipient: 'formula@example.test',
-        recipientName: '+52 33 1234',
-        organization: '-Depto @Admin',
+        recipient: 'maria@example.test',
+        recipientName: '\'@maria Apóstrofo',
+        organization: '+Cultura',
         status: 'not_issued' as const,
         credentialCreated: false,
       },
       {
         recipient: 'carlos@example.test',
-        recipientName: '=SUM(1,2)',
-        organization: 'Org "Incierta", A.C.',
+        recipientName: 'Carlos, name,email',
+        organization: 'Org Incierta',
         expirationDate: '2028-06-15',
         status: 'check_before_retry' as const,
         credentialCreated: true,
       },
     ]
 
-    it('builds check_before_retry rows preserving all recipient fields', () => {
+    it('builds check_before_retry rows preserving all recipient fields verbatim', () => {
       const rows = buildUncertainRows([
         {
-          name: 'Ana, Prueba',
+          name: 'Pérez, Ana "Nani"',
           email: 'ana@example.test',
           organization: 'Org "A"',
           expirationDate: '2028-01-15',
         },
         {
-          name: 'Luis',
+          name: '\'@luis',
           email: 'luis@example.test',
         },
       ], true)
@@ -190,7 +186,7 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
       expect(rows).toEqual([
         {
           recipient: 'ana@example.test',
-          recipientName: 'Ana, Prueba',
+          recipientName: 'Pérez, Ana "Nani"',
           organization: 'Org "A"',
           expirationDate: '2028-01-15',
           status: 'check_before_retry',
@@ -198,155 +194,55 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
         },
         {
           recipient: 'luis@example.test',
-          recipientName: 'Luis',
+          recipientName: '\'@luis',
           status: 'check_before_retry',
           credentialCreated: true,
         },
       ])
     })
 
-    it('formatNotIssuedCsv exports ONLY not_issued rows and excludes issued, issued_no_email, and check_before_retry', () => {
-      const csv = formatNotIssuedCsv(mixedBatch)
-      expect(csv).toContain('marta@example.test')
-      expect(csv).toContain('formula@example.test')
-      expect(csv).not.toContain('issued@example.test')
-      expect(csv).not.toContain('noemail@example.test')
-      expect(csv).not.toContain('carlos@example.test')
-      // Returns empty string when no not_issued rows exist
-      expect(formatNotIssuedCsv(mixedBatch.filter(r => r.status !== 'not_issued'))).toBe('')
+    it('extractNotIssuedRecipients returns ONLY not_issued rows with verbatim names (commas, quotes, accents, leading apostrophe)', () => {
+      const extracted = extractNotIssuedRecipients(mixedBatch)
+      expect(extracted).toEqual([
+        {
+          name: 'Pérez, Marta "Nani"',
+          email: 'marta@example.test',
+          organization: 'Univ Ñandú',
+          expirationDate: '2028-12-31',
+        },
+        {
+          name: '\'@maria Apóstrofo',
+          email: 'maria@example.test',
+          organization: '+Cultura',
+          expirationDate: '',
+        },
+      ])
     })
 
-    it('formatCheckBeforeRetryCsv exports ONLY check_before_retry rows with explicit status and is rejected by the importer', () => {
-      const csv = formatCheckBeforeRetryCsv(mixedBatch, {
+    it('formatCheckBeforeRetryText outputs plain text (one line per person with status) for ONLY check_before_retry rows and is rejected by main CSV importer', () => {
+      const text = formatCheckBeforeRetryText(mixedBatch, {
+        headerLine: 'Check before retrying (reference list — do not import as a batch)',
         statusLabel: 'Check before retrying',
-        detailForRow: () => 'Created unfinished. Check before issuing again.',
       })
-      expect(csv).toContain('status,recipient_name,recipient_email,organization,expirationDate,detail')
-      expect(csv).toContain('Check before retrying')
-      expect(csv).toContain('carlos@example.test')
-      expect(csv).toContain('\'=SUM(1,2)')
-      expect(csv).not.toContain('issued@example.test')
-      expect(csv).not.toContain('noemail@example.test')
-      expect(csv).not.toContain('marta@example.test')
-      expect(formatCheckBeforeRetryCsv(mixedBatch.filter(r => r.status !== 'check_before_retry'), {
+      const lines = text.split('\n')
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toBe('Check before retrying (reference list — do not import as a batch)')
+      expect(lines[1]).toBe('- [Check before retrying] Carlos, name,email <carlos@example.test>')
+      expect(text).not.toContain('issued@example.test')
+      expect(text).not.toContain('noemail@example.test')
+      expect(text).not.toContain('marta@example.test')
+      expect(text).not.toContain('maria@example.test')
+
+      // Returns empty string when there are no check_before_retry rows
+      expect(formatCheckBeforeRetryText(mixedBatch.filter(r => r.status !== 'check_before_retry'), {
+        headerLine: 'Header',
         statusLabel: 'Check before retrying',
-        detailForRow: () => 'Check',
       })).toBe('')
 
-      // Importer MUST refuse the check-before-retry list as a batch
-      expect(parseRecipientsCsv(csv)).toEqual({
-        ok: false,
-        errorCode: 'check_list_not_importable',
-      })
-      expect(parseRecipientsCsv(`\uFEFF${csv}`)).toEqual({
-        ok: false,
-        errorCode: 'check_list_not_importable',
-      })
-    })
-
-    it('extractNotIssuedRecipients extracts ONLY not_issued rows', () => {
-      const extracted = extractNotIssuedRecipients(mixedBatch)
-      expect(extracted.map(r => r.email)).toEqual(['marta@example.test', 'formula@example.test'])
-    })
-
-    it('neutralizes spreadsheet formula triggers (=, +, -, @, tab, CR) and restores them losslessly on reload', () => {
-      const dangerousValues = [
-        '=1+1',
-        '=HYPERLINK("https://x.test","click")',
-        '+52 33 1234',
-        '-Departamento',
-        '@SUM(A1:A2)',
-        '\tConTabulador',
-        '\rConRetorno',
-        '\'=YaConApostrofe',
-        '\'\'+DobleApostrofe',
-      ]
-      for (const raw of dangerousValues) {
-        const safe = neutralizeSpreadsheetCell(raw)
-        expect(safe.startsWith('\''), `expected leading apostrophe for ${JSON.stringify(raw)}`).toBe(true)
-        expect(unneutralizeSpreadsheetCell(safe)).toBe(raw)
-      }
-
-      // Ordinary strings (including apostrophes) stay unchanged
-      for (const ordinary of ['Ana López', 'O\'Brien', '\'Quoted\'', 'Normal, "Text"']) {
-        expect(neutralizeSpreadsheetCell(ordinary)).toBe(ordinary)
-        expect(unneutralizeSpreadsheetCell(ordinary)).toBe(ordinary)
-      }
-    })
-
-    it('round-trips downloaded not-issued CSV (with BOM, commas, quotes, accents, newlines, and formula prefixes) losslessly through parseRecipientsCsv', () => {
-      const rows = [
-        {
-          recipient: 'marta@example.test',
-          recipientName: 'Pérez, Marta "Nani"\nLínea Ñandú',
-          organization: '=HYPERLINK("https://evil.test","Acción")',
-          expirationDate: '2028-12-31',
-          status: 'not_issued' as const,
-          credentialCreated: false,
-        },
-        {
-          recipient: 'special@example.test',
-          recipientName: '\tTabName',
-          organization: '\rCrOrg',
-          expirationDate: '',
-          status: 'not_issued' as const,
-          credentialCreated: false,
-        },
-        {
-          recipient: 'signs@example.test',
-          recipientName: '+Plus -Minus',
-          organization: '@Handle',
-          expirationDate: '',
-          status: 'not_issued' as const,
-          credentialCreated: false,
-        },
-      ]
-
-      const csv = formatNotIssuedCsv(rows)
-      // Verify spreadsheet neutralization is present in raw exported CSV
-      expect(csv).toContain('"\'=HYPERLINK(""https://evil.test"",""Acción"")"')
-      expect(csv).toContain('"\'\tTabName"')
-      expect(csv).toContain('"\'\rCrOrg"')
-      expect(csv).toContain('\'+Plus -Minus')
-      expect(csv).toContain('\'@Handle')
-
-      // Re-import WITH UTF-8 BOM (exact file downloaded by browser)
-      const parsed = parseRecipientsCsv(`\uFEFF${csv}`)
-      expect(parsed).toEqual({
-        ok: true,
-        recipients: [
-          {
-            name: 'Pérez, Marta "Nani"\nLínea Ñandú',
-            email: 'marta@example.test',
-            organization: '=HYPERLINK("https://evil.test","Acción")',
-            expirationDate: '2028-12-31',
-          },
-          {
-            name: '\tTabName',
-            email: 'special@example.test',
-            organization: '\rCrOrg',
-            expirationDate: '',
-          },
-          {
-            name: '+Plus -Minus',
-            email: 'signs@example.test',
-            organization: '@Handle',
-            expirationDate: '',
-          },
-        ],
-      })
-    })
-
-    it('parseRecipientsCsv stays backwards-compatible with simple unquoted CSVs', () => {
-      const simpleCsv = 'name, email, organization, expirationDate\r\nAna Lopez, ana@example.test , Org 1 , 2028-01-01\r\n\r\nBeto Ruiz,beto@example.test,,\r\n'
-      expect(parseRecipientsCsv(simpleCsv)).toEqual({
-        ok: true,
-        recipients: [
-          { name: 'Ana Lopez', email: 'ana@example.test', organization: 'Org 1', expirationDate: '2028-01-01' },
-          { name: 'Beto Ruiz', email: 'beto@example.test', organization: '', expirationDate: '' },
-        ],
-      })
-      expect(parseRecipientsCsv('name,email\n')).toEqual({ ok: false, errorCode: 'empty_or_invalid' })
+      // Exact main CSV importer header check: nameIdx and emailIdx are both -1
+      const headerCols = lines[0]!.split(',').map(h => h.trim().toLowerCase())
+      expect(headerCols.indexOf('name')).toBe(-1)
+      expect(headerCols.indexOf('email')).toBe(-1)
     })
   })
 
@@ -774,6 +670,8 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
         en.issue.results.requestError.createdUnfinishedBody,
         en.issue.results.requestError.unknownTitle,
         en.issue.results.requestError.unknownBody,
+        en.issue.results.guidance.checkBeforeRetry,
+        en.issue.results.checkListHeader,
         es.issue.results.status.checkBeforeRetry,
         es.issue.results.detail.checkCreatedUnfinished,
         es.issue.results.detail.checkUnknown,
@@ -783,6 +681,8 @@ describe('issuance-results classification & contract (PR #54/#55/#57)', () => {
         es.issue.results.requestError.createdUnfinishedBody,
         es.issue.results.requestError.unknownTitle,
         es.issue.results.requestError.unknownBody,
+        es.issue.results.guidance.checkBeforeRetry,
+        es.issue.results.checkListHeader,
       ]
       for (const text of checkTexts) {
         expect(text).not.toMatch(/\bfailed\b|\bfall[oó]\b/i)

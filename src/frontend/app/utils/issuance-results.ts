@@ -67,24 +67,18 @@ export interface ParsedBatchErrorPayload {
   isStrapiPreCreationError: boolean
 }
 
-export interface ParsedRecipientRow {
+export interface RestoredRecipientRow {
   name: string
   email: string
   organization: string
   expirationDate: string
 }
 
-export type ParseRecipientsCsvResult
-  = | { ok: true, recipients: ParsedRecipientRow[] }
-    | { ok: false, errorCode: 'check_list_not_importable' | 'empty_or_invalid' }
-
 const STRAPI_PRE_CREATION_ERROR_NAMES: Record<number, string> = {
   401: 'UnauthorizedError',
   403: 'ForbiddenError',
   404: 'NotFoundError',
 }
-
-const CHECK_LIST_FORBIDDEN_HEADERS = new Set(['status', 'check_status', 'estado'])
 
 export class BatchIssueRequestError extends Error {
   readonly httpStatus: number
@@ -243,7 +237,7 @@ export function classifyBatchRow(
 /**
  * Build per-recipient `check_before_retry` rows when a batch request ends with an
  * uncertain outcome (offline, 500, 502, 504, 429, proxy 401/403/404, malformed 200)
- * so the issuer never loses who was attempted and can copy/export their review list.
+ * so the issuer never loses who was attempted.
  */
 export function buildUncertainRows(
   submittedRecipients: SubmittedRecipientSnapshot[],
@@ -269,242 +263,11 @@ export function buildUncertainRows(
 }
 
 /**
- * Neutralize spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) with a
- * leading apostrophe (`'`). Prefixes any run of leading apostrophes before a trigger
- * character so `unneutralizeSpreadsheetCell` is a lossless bijection on re-import.
+ * Extract ONLY confirmed `not_issued` rows into editable recipient records for the form,
+ * preserving every field verbatim without passing through CSV.
+ * Issued, issued_no_email, and check_before_retry rows are NEVER returned.
  */
-export function neutralizeSpreadsheetCell(value: string): string {
-  if (/^'*[=+\-@\t\r]/.test(value)) {
-    return `'${value}`
-  }
-  return value
-}
-
-/**
- * Reverse `neutralizeSpreadsheetCell` on re-import without altering ordinary strings
- * or hand-written CSV values that were never escaped.
- */
-export function unneutralizeSpreadsheetCell(value: string): string {
-  if (/^'(?='*[=+\-@\t\r])/.test(value)) {
-    return value.slice(1)
-  }
-  return value
-}
-
-function escapeCsvCell(value: string): string {
-  const safe = neutralizeSpreadsheetCell(value)
-  if (/[",\r\n\t]/.test(safe)) {
-    return `"${safe.replace(/"/g, '""')}"`
-  }
-  return safe
-}
-
-/**
- * Export ONLY confirmed `not_issued` rows into an importable RFC 4180 CSV
- * (`name,email,organization,expirationDate`). Issued, issued_no_email, and
- * check_before_retry rows are NEVER included so reloading cannot duplicate credentials.
- */
-export function formatNotIssuedCsv(rows: ClassifiedIssuanceRow[]): string {
-  const notIssued = rows.filter(row => row.status === 'not_issued')
-  if (notIssued.length === 0) {
-    return ''
-  }
-  const header = 'name,email,organization,expirationDate'
-  const lines = notIssued.map(row => [
-    escapeCsvCell(row.recipientName || ''),
-    escapeCsvCell(row.recipient || ''),
-    escapeCsvCell(row.organization || ''),
-    escapeCsvCell(row.expirationDate || ''),
-  ].join(','))
-  return [header, ...lines].join('\n')
-}
-
-/**
- * Export ONLY `check_before_retry` rows into a review-only CSV with explicit status
- * and detail columns. Uses `status,recipient_name,recipient_email,...` headers so
- * the batch importer refuses it instead of loading unverified recipients as a batch.
- * Issued and issued_no_email rows are NEVER included.
- */
-export function formatCheckBeforeRetryCsv(
-  rows: ClassifiedIssuanceRow[],
-  options: {
-    statusLabel: string
-    detailForRow: (row: ClassifiedIssuanceRow) => string
-  },
-): string {
-  const toCheck = rows.filter(row => row.status === 'check_before_retry')
-  if (toCheck.length === 0) {
-    return ''
-  }
-  const header = 'status,recipient_name,recipient_email,organization,expirationDate,detail'
-  const lines = toCheck.map(row => [
-    escapeCsvCell(options.statusLabel),
-    escapeCsvCell(row.recipientName || ''),
-    escapeCsvCell(row.recipient || ''),
-    escapeCsvCell(row.organization || ''),
-    escapeCsvCell(row.expirationDate || ''),
-    escapeCsvCell(options.detailForRow(row)),
-  ].join(','))
-  return [header, ...lines].join('\n')
-}
-
-interface CsvToken {
-  value: string
-  quoted: boolean
-}
-
-/**
- * RFC 4180 CSV parser preserving commas, escaped double quotes, accents, embedded
- * newlines, and formula-neutralized cells, while remaining backwards-compatible
- * with simple unquoted CSV files.
- */
-function parseCsvRecords(rawContent: string): CsvToken[][] {
-  const text = rawContent.startsWith('\uFEFF') ? rawContent.slice(1) : rawContent
-  const records: CsvToken[][] = []
-  let row: CsvToken[] = []
-  let field = ''
-  let inQuotes = false
-  let wasQuoted = false
-  let i = 0
-
-  const pushField = () => {
-    row.push({ value: field, quoted: wasQuoted })
-    field = ''
-    wasQuoted = false
-  }
-
-  const pushRow = () => {
-    // Skip completely empty rows outside quoted content
-    if (row.length > 1 || (row.length === 1 && (row[0]!.quoted || row[0]!.value.trim() !== ''))) {
-      records.push(row)
-    }
-    row = []
-  }
-
-  while (i < text.length) {
-    const ch = text[i]!
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"'
-          i += 2
-          continue
-        }
-        inQuotes = false
-        i += 1
-        continue
-      }
-      field += ch
-      i += 1
-      continue
-    }
-
-    if (ch === '"' && field === '' && !wasQuoted) {
-      inQuotes = true
-      wasQuoted = true
-      i += 1
-      continue
-    }
-
-    if (ch === ',') {
-      pushField()
-      i += 1
-      continue
-    }
-
-    if (ch === '\r' && text[i + 1] === '\n') {
-      pushField()
-      pushRow()
-      i += 2
-      continue
-    }
-
-    if (ch === '\n' || ch === '\r') {
-      pushField()
-      pushRow()
-      i += 1
-      continue
-    }
-
-    field += ch
-    i += 1
-  }
-
-  if (field !== '' || wasQuoted || row.length > 0) {
-    pushField()
-    pushRow()
-  }
-
-  return records
-}
-
-/**
- * Parse a recipient batch CSV (`name,email[,organization,expirationDate]`).
- * - Accepts standard unquoted and RFC 4180 quoted CSVs (with or without UTF-8 BOM).
- * - Restores cells neutralized by `neutralizeSpreadsheetCell` losslessly.
- * - Rejects check-before-retry review lists (`status`/`check_status`/`estado` column).
- */
-export function parseRecipientsCsv(content: string): ParseRecipientsCsvResult {
-  const records = parseCsvRecords(content)
-  if (records.length < 1) {
-    return { ok: false, errorCode: 'empty_or_invalid' }
-  }
-
-  const header = records[0]!.map(cell => cell.value.trim().toLowerCase())
-  if (header.some(col => CHECK_LIST_FORBIDDEN_HEADERS.has(col))) {
-    return { ok: false, errorCode: 'check_list_not_importable' }
-  }
-
-  if (records.length < 2) {
-    return { ok: false, errorCode: 'empty_or_invalid' }
-  }
-
-  const nameIdx = header.indexOf('name')
-  const emailIdx = header.indexOf('email')
-  const orgIdx = header.indexOf('organization')
-  const expIdx = header.indexOf('expirationdate')
-
-  if (nameIdx === -1 || emailIdx === -1) {
-    return { ok: false, errorCode: 'empty_or_invalid' }
-  }
-
-  const readCell = (record: CsvToken[], idx: number, trimAlways: boolean): string => {
-    if (idx === -1 || idx >= record.length) {
-      return ''
-    }
-    const token = record[idx]!
-    const unescaped = unneutralizeSpreadsheetCell(token.value)
-    return (trimAlways || !token.quoted) ? unescaped.trim() : unescaped
-  }
-
-  const parsedRecipients: ParsedRecipientRow[] = []
-  for (let i = 1; i < records.length; i++) {
-    const record = records[i]!
-    const name = readCell(record, nameIdx, false)
-    const email = readCell(record, emailIdx, true)
-    const organization = readCell(record, orgIdx, false)
-    const expirationDate = readCell(record, expIdx, true)
-    if (name.trim() && email) {
-      parsedRecipients.push({
-        name,
-        email,
-        organization,
-        expirationDate,
-      })
-    }
-  }
-
-  if (parsedRecipients.length === 0) {
-    return { ok: false, errorCode: 'empty_or_invalid' }
-  }
-
-  return { ok: true, recipients: parsedRecipients }
-}
-
-/**
- * Extract ONLY confirmed `not_issued` rows into editable recipient records for the form.
- */
-export function extractNotIssuedRecipients(rows: ClassifiedIssuanceRow[]): ParsedRecipientRow[] {
+export function extractNotIssuedRecipients(rows: ClassifiedIssuanceRow[]): RestoredRecipientRow[] {
   return rows
     .filter(row => row.status === 'not_issued')
     .map(row => ({
@@ -513,6 +276,40 @@ export function extractNotIssuedRecipients(rows: ClassifiedIssuanceRow[]): Parse
       organization: row.organization || '',
       expirationDate: row.expirationDate || '',
     }))
+}
+
+function singleLine(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim()
+}
+
+/**
+ * Format ONLY `check_before_retry` rows as plain text (one person per line with
+ * name, email, and status). Starts with a non-CSV heading without `name`/`email`
+ * columns so pasting it into a file is always rejected by the CSV importer.
+ * Issued, issued_no_email, and not_issued rows are NEVER included.
+ */
+export function formatCheckBeforeRetryText(
+  rows: ClassifiedIssuanceRow[],
+  options: {
+    headerLine: string
+    statusLabel: string
+  },
+): string {
+  const toCheck = rows.filter(row => row.status === 'check_before_retry')
+  if (toCheck.length === 0) {
+    return ''
+  }
+  const safeHeader = singleLine(options.headerLine).replace(/,/g, ' -')
+  const status = singleLine(options.statusLabel)
+  const lines = toCheck.map((row) => {
+    const name = row.recipientName ? singleLine(row.recipientName) : ''
+    const email = row.recipient ? singleLine(row.recipient) : ''
+    const identity = name && email
+      ? `${name} <${email}>`
+      : (name || email)
+    return `- [${status}] ${identity}`
+  })
+  return [safeHeader, ...lines].join('\n')
 }
 
 /**

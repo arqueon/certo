@@ -124,11 +124,10 @@ describe('pages/issue.vue — batch issuance outcomes', () => {
       expect((wrapper.find('input[placeholder="Email address"]').element as HTMLInputElement).value).toBe('')
       expect(wrapper.find('button[type="submit"]').attributes('disabled')).toBeDefined()
 
-      // All-issued batch renders NO export or reload buttons (issued recipients are never re-exported)
+      // All-issued batch renders NO action buttons or group guidance
       expect(wrapper.find('[data-testid="load-not-issued"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="download-not-issued-csv"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="copy-check-list"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="download-check-list"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="results-group-guidance"]').exists()).toBe(false)
     }
     finally {
       wrapper.unmount()
@@ -304,12 +303,20 @@ describe('pages/issue.vue — batch issuance outcomes', () => {
     expect(rows[4]!.text()).not.toMatch(/\bfailed\b/i)
     expect(rows[4]!.find('[data-testid="row-detail"]').text()).toMatch(/Could not confirm whether the credential was created/i)
 
-    // Clicking "Load not issued into form" loads ONLY the 1 not_issued row (never issued/issued_no_email/check_before_retry)
+    // Clicking "Load not issued into form" loads ONLY the 1 not_issued row into editable inputs (never issued/issued_no_email/check_before_retry) and does NOT auto-submit
+    const callsBeforeLoad = fetchMock.mock.calls.length
     await wrapper.find('[data-testid="load-not-issued"]').trigger('click')
-    expect((wrapper.find('input[placeholder="Email address"]').element as HTMLInputElement).value).toBe('marta@example.test')
-    expect(wrapper.text()).not.toContain('5 recipients loaded from CSV')
+    const editableRows = wrapper.findAll('[data-testid="manual-recipient-row"]')
+    expect(editableRows).toHaveLength(1)
+    expect((editableRows[0]!.find('input[placeholder="Email address"]').element as HTMLInputElement).value).toBe('marta@example.test')
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeLoad)
 
-    // Copy check list copies ONLY the 2 check_before_retry rows with explicit status column, never issued or not_issued
+    // Group guidance explains what to do with both groups
+    const guidanceText = wrapper.find('[data-testid="results-group-guidance"]').text()
+    expect(guidanceText).toMatch(/Not issued:/i)
+    expect(guidanceText).toMatch(/To check:/i)
+
+    // Copy check list copies plain text (one per line with status) for ONLY the 2 check_before_retry rows
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
@@ -319,15 +326,15 @@ describe('pages/issue.vue — batch issuance outcomes', () => {
     await flushPromises()
     expect(writeText).toHaveBeenCalledTimes(1)
     const copied = writeText.mock.calls[0]![0] as string
-    expect(copied).toContain('status,recipient_name,recipient_email,organization,expirationDate,detail')
-    expect(copied).toContain('carlos@example.test')
-    expect(copied).toContain('sofia@example.test')
+    expect(copied).toContain('Check before retrying (reference list')
+    expect(copied).toContain('- [Check before retrying] carlos@example.test')
+    expect(copied).toContain('- [Check before retrying] sofia@example.test')
     expect(copied).not.toContain('ana@example.test')
     expect(copied).not.toContain('luis@example.test')
     expect(copied).not.toContain('marta@example.test')
   })
 
-  it('loads ONLY not_issued rows (never issued) when multiple not_issued rows exist in a mixed batch', async () => {
+  it('loads ONLY not_issued rows (never issued) as editable inputs when multiple not_issued rows exist in a mixed batch', async () => {
     setupTemplatesAndBatch(() => makeJsonResponse({
       results: [
         { success: true, recipient: 'issued1@example.test', data: { notification: { sent: true } } },
@@ -342,18 +349,54 @@ describe('pages/issue.vue — batch issuance outcomes', () => {
     await wrapper.find('form').trigger('submit.prevent')
     await flushPromises()
 
-    // No check-list buttons when no check_before_retry rows exist
+    // No check-list button when no check_before_retry rows exist
     expect(wrapper.find('[data-testid="copy-check-list"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="download-check-list"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="download-not-issued-csv"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="load-not-issued"]').exists()).toBe(true)
 
     await wrapper.find('[data-testid="load-not-issued"]').trigger('click')
-    expect(wrapper.text()).toContain('2 recipients loaded from CSV')
-    const csvListText = wrapper.find('ul.max-h-32').text()
-    expect(csvListText).toContain('bad1@example.test')
-    expect(csvListText).toContain('bad2@example.test')
-    expect(csvListText).not.toContain('issued1@example.test')
-    expect(csvListText).not.toContain('issued2@example.test')
+    const editableRows = wrapper.findAll('[data-testid="manual-recipient-row"]')
+    expect(editableRows).toHaveLength(2)
+    const loadedEmails = editableRows.map(r => (r.find('input[placeholder="Email address"]').element as HTMLInputElement).value)
+    expect(loadedEmails).toEqual(['bad1@example.test', 'bad2@example.test'])
+  })
+
+  it('main CSV importer accepts extra estado column and leading apostrophes verbatim, ignores name-without-email, and rejects copied check list text', async () => {
+    setupTemplatesAndBatch(() => makeJsonResponse({ results: [] }))
+    const wrapper = await mountSuspended(IssuePage)
+    await flushPromises()
+
+    async function uploadTextFile(content: string) {
+      const input = wrapper.find('#csv-upload').element as HTMLInputElement
+      const file = new File([content], 'test.csv', { type: 'text/csv' })
+      Object.defineProperty(input, 'files', { value: [file], configurable: true })
+      await wrapper.find('#csv-upload').trigger('change')
+      await new Promise(resolve => setTimeout(resolve, 30))
+      await flushPromises()
+    }
+
+    // 1. Standard CSV with extra "estado" column, leading apostrophe, and a name-without-email row
+    await uploadTextFile([
+      'name,email,estado',
+      '\'@maria Apóstrofo,maria@example.test,activo',
+      'Nombre Sin Correo,',
+    ].join('\n'))
+    expect(wrapper.text()).toContain('1 recipients loaded from CSV')
+    const listText = wrapper.find('ul.max-h-32').text()
+    expect(listText).toContain('\'@maria Apóstrofo <maria@example.test>')
+    expect(listText).not.toContain('Nombre Sin Correo')
+
+    // Clear CSV and try importing the plain-text check list -> rejected by main importer!
+    await wrapper.findAll('button').find(b => b.text().trim() === 'Clear')!.trigger('click')
+    await flushPromises()
+
+    const copiedCheckList = [
+      'Check before retrying (reference list — do not import as a batch)',
+      '- [Check before retrying] Rosa Offline <rosa@example.test>',
+      '- [Check before retrying] Diego Offline <diego@example.test>',
+    ].join('\n')
+    await uploadTextFile(copiedCheckList)
+    expect(wrapper.text()).toContain('CSV file is empty or invalid')
+    expect(wrapper.text()).not.toContain('recipients loaded from CSV')
   })
 
   it.each([
@@ -399,15 +442,14 @@ describe('pages/issue.vue — batch issuance outcomes', () => {
       expect((wrapper.find('input[placeholder="Email address"]').element as HTMLInputElement).value).toBe('')
       expect(wrapper.find('button[type="submit"]').attributes('disabled')).toBeDefined()
       expect(wrapper.find('[data-testid="load-not-issued"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="download-not-issued-csv"]').exists()).toBe(false)
 
-      // Copy check list produces non-importable review CSV with explicit status
+      // Copy check list produces plain text (one per line with status), not a CSV batch
       await wrapper.find('[data-testid="copy-check-list"]').trigger('click')
       await flushPromises()
       expect(writeText).toHaveBeenCalledTimes(1)
       const copied = writeText.mock.calls[0]![0] as string
-      expect(copied).toContain('status,recipient_name,recipient_email,organization,expirationDate,detail')
-      expect(copied).toContain('Check before retrying,Persona Incierta,incierta@example.test')
+      expect(copied).toContain('Check before retrying (reference list')
+      expect(copied).toContain('- [Check before retrying] Persona Incierta <incierta@example.test>')
     }
     finally {
       wrapper.unmount()
