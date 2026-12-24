@@ -152,8 +152,8 @@ implementation rather than a real StatusList2021 GZIP+base64 bitstring — see
 
 Every new credential is assigned a slot in its issuer's revocation list at
 issuance time (`credential.ts`'s `issue()`, via
-`api::revocation-list.revocation-list`'s `getOrCreateActiveListForIssuer`/
-`assignNextIndex`), and the serialized OBv3 credential now includes a
+`api::revocation-list.revocation-list`'s `reservePlace`; see
+[numeros-de-revocacion.md](./numeros-de-revocacion.md)), and the serialized OBv3 credential now includes a
 `credentialStatus` (StatusList2021Entry) object pointing at it.
 
 The status list goes first because it is what other verifiers read:
