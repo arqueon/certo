@@ -6,6 +6,7 @@ import { factories } from '@strapi/strapi'
 import { errors } from '@strapi/utils'
 import crypto from 'crypto'
 import { issuerDid } from '../../../utils/issuer-did'
+import { failureReason } from '../../../utils/issuance-outcome'
 import { signCredential } from '../../../utils/data-integrity'
 const { ApplicationError } = errors
 
@@ -143,7 +144,7 @@ export const revocationListExtension = ({ strapi }: { strapi: any }) => ({
 
       return published || created
     } catch (error) {
-      console.error('Error creating status list credential:', error)
+      console.error(`Error creating status list credential: ${failureReason(error)}`)
       throw new ApplicationError(`Error creating status list credential: ${error.message}`)
     }
   },
@@ -210,9 +211,15 @@ export const revocationListExtension = ({ strapi }: { strapi: any }) => ({
         }
       })
 
+      // Read it back: the update does not fail if its commit is lost.
+      const saved = await strapi.entityService.findOne('api::revocation-list.revocation-list', statusListId)
+      if (!(await this.checkStatusInList(saved, statusListIndex))) {
+        throw new ApplicationError('The status list was not saved')
+      }
+
       return true
     } catch (error) {
-      console.error('Error revoking credential in status list:', error)
+      console.error(`Error revoking credential in status list: ${failureReason(error)}`)
       throw new ApplicationError(`Error revoking credential in status list: ${error.message}`)
     }
   }
