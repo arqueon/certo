@@ -5,7 +5,15 @@ import { normalizeAchievementMetadata, normalizeCriteria } from '../../../utils/
 
 import { factories } from '@strapi/strapi'
 import { isPublicCredential, publicVerification } from '../../credential/services/holder-access'
-import { creatorQueryIsPublic, narrowCreatorPopulate, publicAchievement } from '../../../utils/public-profile'
+import { narrowCreatorPopulate, publicAchievement } from '../../../utils/public-profile'
+import {
+  PUBLIC_MAX_PAGE_SIZE,
+  PUBLIC_MEDIA_FIELDS,
+  achievementPublicQueryPolicy,
+  availablePublicProfileFields,
+  preparePublicQuery,
+  withPreparedQuery,
+} from '../../../utils/public-query'
 import { achievementsCreatedTotal } from '../../../monitoring/metrics'
 
 interface Achievement {
@@ -90,14 +98,19 @@ function attachPublicCreator(sanitized: any, raw: any) {
 }
 
 export default factories.createCoreController('api::achievement.achievement', ({ strapi }) => ({
-  // Both reads are public (`auth: false`) and accept ?populate=. Strapi 5's
-  // output sanitizer removes every relation when `ctx.state.auth` is empty
-  // (even when a service JWT is sent), so `creator` is re-attached from the
-  // same batched query result through `publicAchievement` (whitelist only).
+  // Both reads are public (`auth: false`) and accept ?populate=. Queries are
+  // validated and normalized against an explicit allowlist + pagination cap
+  // before hitting Strapi's query engine (preventing media `image.related`
+  // amplification, private-field filter/sort oracles, and unbounded pages).
+  // Strapi 5's output sanitizer removes every relation when `ctx.state.auth`
+  // is empty (even when a service JWT is sent), so `creator` is re-attached
+  // from the same batched query result through `publicAchievement`.
   async find(ctx) {
-    if (!creatorQueryIsPublic(ctx.query)) return ctx.badRequest('Unsupported filter on the creator')
-    await this.validateQuery(ctx)
-    const sanitizedQuery = narrowCreatorPopulate(await this.sanitizeQuery(ctx))
+    const prepared = preparePublicQuery(ctx.query, achievementPublicQueryPolicy(strapi))
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const queryCtx = withPreparedQuery(ctx, prepared.query!)
+    await this.validateQuery(queryCtx)
+    const sanitizedQuery = narrowCreatorPopulate(await this.sanitizeQuery(queryCtx))
     const { results, pagination } = await strapi.service('api::achievement.achievement').find(sanitizedQuery)
     const sanitizedResults = await this.sanitizeOutput(results, ctx)
     const data = Array.isArray(sanitizedResults)
@@ -107,10 +120,12 @@ export default factories.createCoreController('api::achievement.achievement', ({
   },
 
   async findOne(ctx) {
-    if (!creatorQueryIsPublic(ctx.query)) return ctx.badRequest('Unsupported filter on the creator')
+    const prepared = preparePublicQuery(ctx.query, achievementPublicQueryPolicy(strapi), { single: true })
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const queryCtx = withPreparedQuery(ctx, prepared.query!)
     const { id } = ctx.params
-    await this.validateQuery(ctx)
-    const sanitizedQuery = narrowCreatorPopulate(await this.sanitizeQuery(ctx))
+    await this.validateQuery(queryCtx)
+    const sanitizedQuery = narrowCreatorPopulate(await this.sanitizeQuery(queryCtx))
     const entity = await strapi.service('api::achievement.achievement').findOne(id, sanitizedQuery)
     const sanitizedEntity = await this.sanitizeOutput(entity, ctx)
     return this.transformResponse(attachPublicCreator(sanitizedEntity, entity))
@@ -198,37 +213,64 @@ export default factories.createCoreController('api::achievement.achievement', ({
   async findWithCredentials(ctx) {
     try {
       const { id } = ctx.params
-      
-      const achievement = await strapi.entityService.findOne('api::achievement.achievement', id, {
+      const profileFields = availablePublicProfileFields(strapi)
+      const scalarFields = [...achievementPublicQueryPolicy(strapi).scalarFields]
+
+      const achievement = await (strapi.entityService as any).findOne('api::achievement.achievement', id, {
         status: 'published',
-        populate: ['credentials', 'credentials.recipient', 'image', 'creator', 'criteria']
+        fields: scalarFields,
+        populate: {
+          image: { fields: [...PUBLIC_MEDIA_FIELDS] },
+          creator: { fields: profileFields, populate: { image: { fields: ['url'] } } },
+          criteria: true,
+        },
       }) as Achievement
-      
+
       if (!achievement) {
         return ctx.notFound('Achievement not found')
       }
-      
+
+      const rawCredentials = await (strapi.entityService as any).findMany('api::credential.credential', {
+        status: 'published',
+        filters: {
+          achievement: { id: achievement.id },
+          publicLinkActive: { $ne: false },
+        },
+        populate: { recipient: { fields: ['id', 'name'] } },
+        limit: PUBLIC_MAX_PAGE_SIZE,
+      })
+
       achievement.creator = publicAchievement(achievement).creator
-      achievement.credentials = (achievement.credentials || []).filter(isPublicCredential)
-        .map(rawCredential => publicVerification({ rawCredential }).rawCredential)
+      achievement.credentials = (rawCredentials || []).filter(isPublicCredential)
+        .map((rawCredential: any) => publicVerification({ rawCredential }).rawCredential)
       ctx.set('Cache-Control', 'no-store')
       return { data: achievement }
     } catch (err) {
       ctx.badRequest('Error fetching achievement', { error: err })
     }
   },
-  
+
   // Custom method to find achievements by creator id
   async findByCreator(ctx) {
     try {
       const { creatorId } = ctx.params
-      if (!creatorId) {
-        return ctx.badRequest('Missing creatorId parameter')
+      if (!creatorId || !/^[1-9]\d*$/.test(String(creatorId))) {
+        return ctx.badRequest('Invalid creatorId parameter')
       }
-      const achievements = await strapi.entityService.findMany('api::achievement.achievement', {
+      const profileFields = availablePublicProfileFields(strapi)
+      const scalarFields = [...achievementPublicQueryPolicy(strapi).scalarFields]
+      const achievements = await (strapi.entityService as any).findMany('api::achievement.achievement', {
         status: 'published',
-        filters: { creator: { id: creatorId } },
-        populate: ['criteria', 'image', 'alignment', 'skills', 'creator'],
+        fields: scalarFields,
+        filters: { creator: { id: Number(creatorId) } },
+        populate: {
+          criteria: true,
+          image: { fields: [...PUBLIC_MEDIA_FIELDS] },
+          alignment: true,
+          skills: true,
+          creator: { fields: profileFields, populate: { image: { fields: ['url'] } } },
+        },
+        limit: 200,
       })
       return { data: achievements.map(publicAchievement) }
     } catch (err) {

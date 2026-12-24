@@ -1,5 +1,6 @@
 /** Public evidence must not reveal a credential whose holder restricted it. */
 import { factories } from '@strapi/strapi'
+import { evidencePublicQueryPolicy, preparePublicQuery, withPreparedQuery } from '../../../utils/public-query'
 
 function visibilityFilter(ctx: any) {
   const visible: any[] = [
@@ -15,8 +16,11 @@ function visibilityFilter(ctx: any) {
 
 export default factories.createCoreController('api::evidence.evidence', ({ strapi }) => ({
   async find(ctx) {
-    await this.validateQuery(ctx)
-    const query = await this.sanitizeQuery(ctx)
+    const prepared = preparePublicQuery(ctx.query, evidencePublicQueryPolicy())
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const queryCtx = withPreparedQuery(ctx, prepared.query!)
+    await this.validateQuery(queryCtx)
+    const query = await this.sanitizeQuery(queryCtx)
     const { results, pagination } = await strapi.service('api::evidence.evidence').find({
       ...query, filters: { $and: [query.filters || {}, visibilityFilter(ctx)] },
     })
@@ -25,8 +29,11 @@ export default factories.createCoreController('api::evidence.evidence', ({ strap
   },
 
   async findOne(ctx) {
-    await this.validateQuery(ctx)
-    const query = await this.sanitizeQuery(ctx)
+    const prepared = preparePublicQuery(ctx.query, evidencePublicQueryPolicy(), { single: true })
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const queryCtx = withPreparedQuery(ctx, prepared.query!)
+    await this.validateQuery(queryCtx)
+    const query = await this.sanitizeQuery(queryCtx)
     const { results } = await strapi.service('api::evidence.evidence').find({
       ...query,
       filters: { $and: [{ documentId: ctx.params.id }, visibilityFilter(ctx)] },

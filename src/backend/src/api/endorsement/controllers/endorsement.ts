@@ -3,6 +3,8 @@
  */
 
 import { factories } from '@strapi/strapi'
+import { publicProfileRef } from '../../../utils/public-profile'
+import { endorsementPublicQueryPolicy, preparePublicQuery } from '../../../utils/public-query'
 
 // Define interface for endorsement
 interface Endorsement {
@@ -18,7 +20,37 @@ interface Endorsement {
   proof?: any[]
 }
 
+function attachPublicEndorser(sanitized: any, raw: any) {
+  if (!sanitized || !raw || !('endorser' in raw)) return sanitized
+  const { endorser } = raw
+  return {
+    ...sanitized,
+    endorser: endorser && typeof endorser === 'object' ? publicProfileRef(endorser) : endorser,
+  }
+}
+
 export default factories.createCoreController('api::endorsement.endorsement', ({ strapi }) => ({
+  async find(ctx) {
+    const prepared = preparePublicQuery(ctx.query, endorsementPublicQueryPolicy(strapi))
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const { results, pagination } = await strapi.service('api::endorsement.endorsement').find(prepared.query)
+    const sanitizedResults = await this.sanitizeOutput(results, ctx)
+    const data = Array.isArray(sanitizedResults)
+      ? sanitizedResults.map((row, index) => attachPublicEndorser(row, results[index]))
+      : sanitizedResults
+    return this.transformResponse(data, { pagination })
+  },
+
+  async findOne(ctx) {
+    const prepared = preparePublicQuery(ctx.query, endorsementPublicQueryPolicy(strapi), { single: true })
+    if (!prepared.ok) return ctx.badRequest(prepared.error)
+    const { id } = ctx.params
+    const entity = await strapi.service('api::endorsement.endorsement').findOne(id, prepared.query)
+    if (!entity) return ctx.notFound('Endorsement not found')
+    const sanitizedEntity = await this.sanitizeOutput(entity, ctx)
+    return this.transformResponse(attachPublicEndorser(sanitizedEntity, entity))
+  },
+
   // Custom controller methods for endorsement
   async verifyEndorsement(ctx) {
     try {
