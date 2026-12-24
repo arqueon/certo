@@ -242,8 +242,14 @@ export default factories.createCoreController('api::credential.credential', ({ s
       // this server is told that a revocation is done when it is not.
       // Credentials issued before status lists existed don't have one.
       if (existing.statusList && existing.statusListIndex != null) {
-        await strapi.service('api::revocation-list.revocation-list')
-          .revokeCredentialInStatusList(existing.statusList.id, existing.statusListIndex)
+        const lists = strapi.service('api::revocation-list.revocation-list')
+        // Earlier versions could give several credentials the same number.
+        const others = await lists.othersRevokedWith(existing)
+        if (others) {
+          strapi.log.error(`[credential.revoke] Credential ${id} was not revoked: ${others} other valid credential(s) share its number ${existing.statusListIndex} in status list ${existing.statusList.id} (docs/numeros-de-revocacion.md)`)
+          return ctx.badRequest('Not revoked: other valid credentials share its revocation number and would be revoked too. Nothing was changed.', { sharedStatusListIndex: true })
+        }
+        await lists.revokeCredentialInStatusList(existing.statusList.id, existing.statusListIndex)
         statusListUpdated = true
       }
 

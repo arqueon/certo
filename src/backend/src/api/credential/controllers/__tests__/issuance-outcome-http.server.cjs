@@ -1,8 +1,11 @@
-// Real Strapi 5 HTTP server for issuance-outcome-http.test.ts. SQLite by
+// Real Strapi 5 HTTP server for issuance-outcome-http.test.ts and
+// revocation-numbers-http.test.ts. SQLite by
 // default, PostgreSQL with `TEST_DATABASE_CLIENT=postgres` plus DATABASE_*.
 // The test makes individual steps fail over IPC: `sql` runs statements (used
 // to install triggers), `patch` breaks what has no table of its own, and `cut`
 // really cuts the connection to PostgreSQL, which goes through a proxy here.
+// With OUTCOME_JOIN (what another server answered as `join`) it is a second
+// process on the same database.
 'use strict'
 
 const fs = require('node:fs')
@@ -42,7 +45,7 @@ Object.assign(process.env, {
   RATE_LIMIT_MAX: '100000',
   // Prints every field of each entry, so the test can look for personal data.
   LOG_FORMAT_JSON: 'true',
-})
+}, JSON.parse(process.env.OUTCOME_JOIN || '{}'))
 
 fs.mkdirSync(path.join(backendDir, 'public/uploads'), { recursive: true })
 const { compileStrapi, createStrapi } = require('@strapi/strapi')
@@ -62,7 +65,8 @@ process.on('disconnect', () => void shutdown())
 
 // `before`: the statement never reaches the server. `atCommit`: it does, but the
 // COMMIT of its transaction does not. `afterCommit`: the server commits and
-// the answer is lost on the way back.
+// the answer is lost on the way back. `afterUpdate`: the same for a single
+// UPDATE without a transaction.
 let cut = null
 let cuts = 0
 function startProxy() {
@@ -78,14 +82,15 @@ function startProxy() {
         matched = true
         if (cut.when === 'before') { cut = null; cuts++; return drop() }
       }
-      if (matched && /COMMIT/.test(text)) {
+      if (matched && cut?.when === 'afterUpdate') committing = true
+      else if (matched && /COMMIT/.test(text)) {
         if (cut?.when === 'atCommit') { cut = null; cuts++; return drop() }
         committing = true
       }
       server.write(chunk)
     })
     server.on('data', chunk => {
-      if (committing && chunk.toString('latin1').includes('COMMIT')) { cut = null; cuts++; return drop() }
+      if (committing && /COMMIT|UPDATE/.test(chunk.toString('latin1'))) { cut = null; cuts++; return drop() }
       client.write(chunk)
     })
     for (const socket of [client, server]) { socket.on('error', drop); socket.on('close', drop) }
@@ -133,6 +138,11 @@ async function main() {
   await app.server.mount()
   await new Promise(resolve => app.server.httpServer.listen(0, '127.0.0.1', resolve))
 
+  if (process.env.OUTCOME_JOIN) {
+    listen()
+    return reply({ type: 'ready', baseUrl: `http://127.0.0.1:${app.server.httpServer.address().port}` })
+  }
+
   const role = await app.query('plugin::users-permissions.role').findOne({ where: { type: 'authenticated' } })
   const permission = { action: 'api::credential.credential.batchIssue', role: role.id }
   if (!(await app.query('plugin::users-permissions.permission').findOne({ where: permission }))) {
@@ -151,40 +161,47 @@ async function main() {
     data: { name: 'Example', description: 'd', achievementId: 'example', achievementType: 'Badge', creator: profile.id, criteria: { narrative: 'x' }, publishedAt },
   })
 
-  process.on('message', async ({ type, id, sql, name, on, data, value }) => {
-    if (type === 'shutdown') return shutdown()
-    try {
-      let result = null
-      if (type === 'sql') {
-        const raw = await app.db.connection.raw(sql)
-        result = raw?.rows ?? raw
-      } else if (type === 'patch') {
-        broken[on ? 'add' : 'delete'](name)
-      } else if (type === 'env') {
-        result = process.env[name] ?? null
-        if (value === null) delete process.env[name]
-        else process.env[name] = value
-      } else if (type === 'cut') {
-        cut = data
-        result = cuts
-      } else if (type === 'bit') {
-        // From the list as it is published, not from the credential.
-        const { statusList, statusListIndex } = await app.entityService.findOne('api::credential.credential', data, { populate: ['statusList'] })
-        const lists = app.service('api::revocation-list.revocation-list')
-        const list = await app.entityService.findOne('api::revocation-list.revocation-list', statusList.id, { populate: ['issuer'] })
-        const published = await lists.serializeCredential(list)
-        result = await lists.checkStatusInList({ encodedList: published.credentialSubject.encodedList }, statusListIndex)
-      } else if (type === 'mark') {
-        process.stdout.write(`${name}\n`)
-        process.stderr.write(`${name}\n`)
-      } else if (type === 'schedule') {
-        result = (await app.entityService.create('api::scheduled-issuance.scheduled-issuance', { data })).id
+  function listen() {
+    process.on('message', async ({ type, id, sql, name, on, data, value }) => {
+      if (type === 'shutdown') return shutdown()
+      try {
+        let result = null
+        if (type === 'sql') {
+          const raw = await app.db.connection.raw(sql)
+          result = raw?.rows ?? raw
+        } else if (type === 'patch') {
+          broken[on ? 'add' : 'delete'](name)
+        } else if (type === 'env') {
+          result = process.env[name] ?? null
+          if (value === null) delete process.env[name]
+          else process.env[name] = value
+        } else if (type === 'cut') {
+          cut = data
+          result = cuts
+        } else if (type === 'bit') {
+          // From the list as it is published, not from the credential.
+          const { statusList, statusListIndex } = await app.entityService.findOne('api::credential.credential', data, { populate: ['statusList'] })
+          const lists = app.service('api::revocation-list.revocation-list')
+          const list = await app.entityService.findOne('api::revocation-list.revocation-list', statusList.id, { populate: ['issuer'] })
+          const published = await lists.serializeCredential(list)
+          result = await lists.checkStatusInList({ encodedList: published.credentialSubject.encodedList }, statusListIndex)
+        } else if (type === 'lists') {
+          // All at once, on the service that owns the lists.
+          const lists = app.service('api::revocation-list.revocation-list')
+          result = await Promise.all(data.map(args => lists[name](...args)))
+        } else if (type === 'mark') {
+          process.stdout.write(`${name}\n`)
+          process.stderr.write(`${name}\n`)
+        } else if (type === 'schedule') {
+          result = (await app.entityService.create('api::scheduled-issuance.scheduled-issuance', { data })).id
+        }
+        reply({ id, result })
+      } catch (error) {
+        reply({ id, error: error.message })
       }
-      reply({ id, result })
-    } catch (error) {
-      reply({ id, error: error.message })
-    }
-  })
+    })
+  }
+  listen()
 
   reply({
     type: 'ready',
@@ -192,6 +209,8 @@ async function main() {
     tokens: { issuer: token(issuer), other: token(other) },
     issuerUserId: issuer.id,
     achievementId: achievement.id,
+    profileId: profile.id,
+    join: Object.fromEntries(['DATABASE_FILENAME', 'ENCRYPTION_KEY', 'JWT_SECRET'].filter(name => process.env[name]).map(name => [name, process.env[name]])),
   })
 }
 

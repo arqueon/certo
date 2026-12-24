@@ -123,9 +123,8 @@ export default ({ strapi }) => ({
 
       // Reserve a slot for this credential in the issuer's revocation
       // status list (Bitstring Status List), creating the list on first use.
-      const revocationListService = strapi.service('api::revocation-list.revocation-list')
-      const statusList = await revocationListService.getOrCreateActiveListForIssuer(credentialPayload.issuer)
-      const { index: statusListIndex, statusListId } = await revocationListService.assignNextIndex(statusList.id)
+      const { statusListId, statusListIndex } = await strapi.service('api::revocation-list.revocation-list')
+        .reservePlace(credentialPayload.issuer)
 
       // Create the credential. If this throws, the row may still have been
       // committed (a connection cut during COMMIT); only a validation error
