@@ -18,13 +18,22 @@ const CREATED = 'The credential was created but its issuance did not finish. Che
 const UNKNOWN = 'The issuance failed and the credential may have been created. Check it before trying again.'
 
 export class IssuanceError extends Error {
-  constructor(readonly credentialCreated: boolean | undefined, readonly cause: any, readonly credentialId?: string) {
+  /** Not a property, so that printing the error does not print them. */
+  #personal: unknown[]
+
+  constructor(readonly credentialCreated: boolean | undefined, readonly cause: any, readonly credentialId?: string, personal: unknown[] = []) {
     super(credentialCreated === false
       // Only a rejected request explains itself. Anything else (SQL, signing
       // keys, network) is internal and stays in the server log.
       ? (cause instanceof ValidationError || cause instanceof SigningNotAllowed ? cause.message : 'Failed to issue credential')
       : credentialCreated ? CREATED : UNKNOWN)
     this.name = 'IssuanceError'
+    this.#personal = personal
+  }
+
+  /** Who it was for: values to keep out of the log. */
+  static personalOf(error: any): unknown[] {
+    return error instanceof IssuanceError ? error.#personal : []
   }
 }
 
@@ -71,7 +80,7 @@ export function failureReason(error: any, personal: unknown[] = []): string {
     .replace(/\b(insert into|update|delete from|select)\s+(?:distinct\s+)?(["`][^\s(,]*)[\s\S]* - /i, '$1 $2 - ')
     .replace(/but the final value was:[\s\S]*/, 'but another type was sent')
     .replace(/: "[\s\S]*"$/, ': [value]')
-  for (const value of personal) {
+  for (const value of [...personal, ...IssuanceError.personalOf(error)]) {
     if (typeof value === 'string' && value.trim().length > 2) reason = reason.split(value.trim()).join('[personal data]')
   }
   reason = reason.replace(/[^\s<>"'`,;:()[\]]+(?:@|%40)[^\s<>"'`,;:()[\]]*/gi, '[email]')

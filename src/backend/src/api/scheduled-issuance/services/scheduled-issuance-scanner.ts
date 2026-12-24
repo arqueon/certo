@@ -2,6 +2,9 @@ import { bestEffort, failureReason, issuanceFailure } from '../../../utils/issua
 
 const UID = 'api::scheduled-issuance.scheduled-issuance' as any;
 
+/** What an item says while it is being issued, and for good if the process stops halfway. */
+export const STARTED = 'The issuance started but its result was not saved. Check whether the credential exists before scheduling it again.';
+
 /**
  * Moves an item out of `pending` in a single statement, so that of several
  * scans, or a scan and a cancellation, only one gets it.
@@ -45,7 +48,7 @@ export default () => ({
     try {
       const taken = await takePending(item.id, {
         status: 'failed',
-        failureReason: 'The issuance started but its result was not saved. Check whether the credential exists before scheduling it again.',
+        failureReason: STARTED,
       });
       if (!taken) return null;
     } catch (err: any) {

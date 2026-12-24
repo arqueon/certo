@@ -49,6 +49,7 @@ export default ({ strapi }) => ({
     // flight, true once it exists. Whatever fails, the caller gets this value.
     let credentialCreated: boolean | undefined = false
     let credentialId: string | undefined
+    const personal = [recipient?.name, recipient?.email, metadata?.subject?.name]
     try {
       // Validated before anything is created: a result a verifier cannot
       // resolve must fail the issue, not produce a half-meaningful credential.
@@ -71,6 +72,7 @@ export default ({ strapi }) => ({
       let subjectMetadata0023 = validated.subjectMetadata0023
 
       const recipientEntity = await this.findOrCreateRecipientProfile(recipient)
+      personal.push(recipientEntity.name, recipientEntity.email)
       if (typeof recipientEntity.email !== 'string' || !recipientEntity.email.trim()) {
         throw new errors.ValidationError('Recipient email is required for issuance')
       }
@@ -174,7 +176,7 @@ export default ({ strapi }) => ({
       if (evidence && evidence.length > 0) {
         for (const item of evidence) {
           if (item.name || item.description) {
-            await strapi.entityService.create('api::evidence.evidence', {
+            const saved = await strapi.entityService.create('api::evidence.evidence', {
               data: {
                 name: item.name || 'Evidencia',
                 description: item.description || '',
@@ -187,6 +189,8 @@ export default ({ strapi }) => ({
                 publishedAt: new Date(),
               }
             })
+            // Signing reads it back: without it, the signed document would lack its evidence.
+            await confirmSaved(strapi, 'api::evidence.evidence', { id: saved.id, credential: { id: credential.id } })
           }
         }
       }
@@ -240,7 +244,7 @@ export default ({ strapi }) => ({
           emailSent = true
         }
       } catch (e) {
-        strapi.log.error(`[credential.issue] email for credential ${credential.id} failed: ${failureReason(e, [recipientEntity.email, recipientEntity.name, recipient.name])}`)
+        strapi.log.error(`[credential.issue] email for credential ${credential.id} failed: ${failureReason(e, personal)}`)
         emailError = 'Failed to send notification email'
       }
 
@@ -285,7 +289,7 @@ export default ({ strapi }) => ({
       }
     } catch (error) {
       // The caller logs it, with what it knows about the request.
-      throw new IssuanceError(credentialCreated, error, credentialCreated === false ? undefined : credentialId)
+      throw new IssuanceError(credentialCreated, error, credentialCreated === false ? undefined : credentialId, personal)
     }
   },
 

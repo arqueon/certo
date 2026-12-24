@@ -211,7 +211,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
    * Revoke a credential
    */
   async revoke(ctx) {
-    let credentialRevoked = false
+    let statusListUpdated = false
     try {
       const { id } = ctx.params
       const { reason } = ctx.request.body ?? {}
@@ -237,24 +237,23 @@ export default factories.createCoreController('api::credential.credential', ({ s
         return ctx.forbidden('Only the owner of the issuer profile can revoke this credential')
       }
 
-      // Update the credential to revoked status
+      // The issuer's status list first: it is what other verifiers read. If it
+      // fails, the credential is still valid everywhere, and nobody who asks
+      // this server is told that a revocation is done when it is not.
+      // Credentials issued before status lists existed don't have one.
+      if (existing.statusList && existing.statusListIndex != null) {
+        await strapi.service('api::revocation-list.revocation-list')
+          .revokeCredentialInStatusList(existing.statusList.id, existing.statusListIndex)
+        statusListUpdated = true
+      }
+
       const updatedCredential = await strapi.entityService.update('api::credential.credential', id, {
         data: {
           revoked: true,
           revocationReason: reason || 'No reason provided'
         },
       })
-
       await confirmSaved(strapi, 'api::credential.credential', { id: existing.id, revoked: true })
-      credentialRevoked = true
-
-      // Also flip the bit in the issuer's status list, if this credential
-      // has one (older credentials issued before status lists existed
-      // won't - revoked: true above is still authoritative for those).
-      if (existing?.statusList && existing.statusListIndex != null) {
-        const revocationListService = strapi.service('api::revocation-list.revocation-list')
-        await revocationListService.revokeCredentialInStatusList(existing.statusList.id, existing.statusListIndex)
-      }
 
       // Revoked everywhere: nothing below may turn this into an error.
       await bestEffort(strapi, `credential.revoked event for credential ${id}`, () =>
@@ -283,10 +282,9 @@ export default factories.createCoreController('api::credential.credential', ({ s
       return { success: true, credential: updatedCredential }
     } catch (error) {
       strapi.log.error(`[credential.revoke] Credential ${ctx.params.id}: ${failureReason(error)}`)
-      // Marked as revoked, but the published status list still says it is
-      // valid. Revoking again is safe and completes it.
-      if (credentialRevoked) {
-        return ctx.internalServerError('The credential was revoked but its status list was not updated. Try again.', { credentialRevoked })
+      // Other verifiers already reject it: this is not "nothing happened".
+      if (statusListUpdated) {
+        return ctx.internalServerError('The credential was revoked in the status list but its record was not updated. Try again to finish.', { statusListUpdated })
       }
       // It may or may not be revoked (the connection can be cut while saving),
       // so the answer claims neither.

@@ -35,8 +35,7 @@ const sql = (statement: string) => ipc({ type: 'sql', sql: statement })
 const count = async (table: string, where = '1=1') => Number((await sql(`select count(*) as n from ${table} where ${where}`))[0].n)
 
 /** Makes `event` on `table` fail inside the database; returns how to undo it. */
-async function failOn(table: string, event: 'INSERT' | 'UPDATE', when = postgres ? 'true' : '1') {
-  const message = 'internal detail leak@example.test'
+async function failOn(table: string, event: 'INSERT' | 'UPDATE', when = postgres ? 'true' : '1', message = 'internal detail leak@example.test') {
   if (postgres) {
     await sql(`CREATE OR REPLACE FUNCTION outcome_fault() RETURNS trigger AS $$ BEGIN IF ${when} THEN RAISE EXCEPTION '${message}'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`)
     await sql(`CREATE TRIGGER outcome_fault BEFORE ${event} ON ${table} FOR EACH ROW EXECUTE FUNCTION outcome_fault()`)
@@ -285,6 +284,12 @@ describe('outcome of a failed issuance', () => {
       expect(answer.body.results[0].data.notification).toEqual({ sent: false, error: 'Failed to send notification email' })
       expect(answer.text).not.toMatch(/smtp|Relay/)
     })
+    test('an internal reason that quotes the name is logged without it', async () => {
+      const quoting = () => failOn('credentials', 'INSERT', undefined, 'internal detail for Nombre Reservado leak@example.test')
+      await during(quoting(), () => post(ISSUE, request()))
+      await during(quoting(), () => post(BATCH, batch([person()])))
+      expect((await readLog()).match(/internal detail for \[personal data\] \[email\]/g)).toHaveLength(2)
+    })
     test('the log tells recipients apart by position', async () => {
       await post(BATCH, batch([person(), { name: 'Nombre Reservado', email: 'not-an-address@' }]))
       expect(await readLog()).toContain(`Achievement ${env.achievementId}, recipient #1: email must be a valid email`)
@@ -346,6 +351,17 @@ describe('outcome of a failed issuance', () => {
       expect(answers.reduce((total, answer) => total + answer.body.data.failed, 0)).toBe(0)
       for (const item of items) expect((await item()).status).toBe('issued')
     })
+    test('cancelling while it is being issued says so', async () => {
+      await schedule()
+      const [{ id }] = await sql('select max(id) as id from scheduled_issuances')
+      const undo = await patch('slowEmail')
+      const running = scan()
+      while (await count('scheduled_issuances', `id = ${id} and status = 'pending'`)) await new Promise(resolve => setTimeout(resolve, 5))
+      const cancelled = await post(`/api/scheduled-issuances/${id}/cancel`, {})
+      expect([cancelled.status, cancelled.body.error.message]).toEqual([400, 'Cannot cancel — its issuance has already started'])
+      expect((await running).body.data.issued).toBe(1)
+      await undo()
+    })
     test('is either cancelled or issued, never both', async () => {
       for (let round = 0; round < 5; round++) {
         const item = await schedule()
@@ -367,6 +383,19 @@ describe('outcome of a failed issuance', () => {
   })
 
   describe('renew and revoke', () => {
+    /** What this server says, and what the published list tells other verifiers. */
+    const seenAsRevoked = async (id: number) => {
+      const [row] = await sql(`select revoked, credential_id from credentials where id = ${id}`)
+      const verified: any = await (await fetch(`${env.baseUrl}/api/credentials/${encodeURIComponent(row.credential_id)}/verify`)).json()
+      return { row: Boolean(row.revoked), list: await ipc({ type: 'bit', data: id }), verified: verified.verified }
+    }
+    const expectHalfDone = (answer: any) => {
+      expect(answer.status).toBe(500)
+      expect(answer.body.error).toMatchObject({ message: expect.stringMatching(/was revoked in the status list/), details: { statusListUpdated: true } })
+      expectNoInternals(answer.text)
+    }
+    const NOWHERE = { row: false, list: false, verified: true }
+    const EVERYWHERE = { row: true, list: true, verified: false }
     const expectUnconfirmed = (answer: any) => {
       expect(answer.status).toBe(500)
       expect(answer.body.error).toMatchObject({ message: 'The revocation could not be confirmed. It is safe to try again.', details: {} })
@@ -402,7 +431,7 @@ describe('outcome of a failed issuance', () => {
     })
     test.each<[string, () => Promise<() => Promise<unknown>>]>([
       ['reading the credential', () => withoutTable('credentials')],
-      ['saving the revocation', () => failOn('credentials', 'UPDATE')],
+      ['updating the status list', () => failOn('revocation_lists', 'UPDATE')],
     ])('revoking claims nothing when %s fails', async (_name, fault) => {
       const id = await issued()
       const undo = await fault()
@@ -411,35 +440,57 @@ describe('outcome of a failed issuance', () => {
       expect(await readLog()).toContain(`[credential.revoke] Credential ${id}: `)
       expect((await revoke(id)).status).toBe(200)
     })
-    test('revoking is an error while the status list is not updated, and can be repeated', async () => {
+    test('revoking changes nothing while the status list fails, and can be repeated', async () => {
       const id = await issued()
       const { answer } = await during(failOn('revocation_lists', 'UPDATE'), () => revoke(id))
-      expect(answer.status).toBe(500)
-      expect(answer.body.error.details).toEqual({ credentialRevoked: true })
-      expectNoInternals(answer.text)
+      expectUnconfirmed(answer)
+      expect(await seenAsRevoked(id)).toEqual(NOWHERE)
       expect((await revoke(id)).status).toBe(200)
+      expect(await seenAsRevoked(id)).toEqual(EVERYWHERE)
     })
-
-    const revokeCutting = async (statement: string, when: Moment) => {
-      const { credential: { id, credentialId } } = (await post(ISSUE, request())).body
+    test('revoking says that it is half done when only the record fails, and repeating finishes it', async () => {
+      const id = await issued()
+      const { answer } = await during(failOn('credentials', 'UPDATE'), () => revoke(id))
+      expectHalfDone(answer)
+      expect(await seenAsRevoked(id)).toEqual({ row: false, list: true, verified: false })
+      expect((await revoke(id)).status).toBe(200)
+      expect(await seenAsRevoked(id)).toEqual(EVERYWHERE)
+    })
+    test('revoking finishes what an earlier version left with an outdated list', async () => {
+      const id = await issued()
+      await sql(`update credentials set revoked = true where id = ${id}`)
+      expect(await seenAsRevoked(id)).toEqual({ row: true, list: false, verified: false })
+      expect((await revoke(id)).status).toBe(200)
+      expect(await seenAsRevoked(id)).toEqual(EVERYWHERE)
+    })
+    test('revoking twice, or without a status list, is a success', async () => {
+      const id = await issued()
+      expect([(await revoke(id)).status, (await revoke(id)).status]).toEqual([200, 200])
+      const older = await issued()
+      await sql(`update credentials set status_list_index = null where id = ${older}`)
+      await sql(`delete from credentials_status_list_lnk where credential_id = ${older}`)
+      const { answer } = await during(failOn('credentials', 'UPDATE'), () => revoke(older))
+      expectUnconfirmed(answer)
+      expect((await revoke(older)).status).toBe(200)
+      expect(await count('credentials', `id = ${older} and revoked = true`)).toBe(1)
+    })
+    ;(postgres ? test : test.skip).each<[string, string, Moment, 'unconfirmed' | 'half' | 'done', any]>([
+      ['the list', 'update "public"."revocation_lists"', 'before', 'unconfirmed', NOWHERE],
+      ['the list', 'update "public"."revocation_lists"', 'atCommit', 'unconfirmed', NOWHERE],
+      ['the list', 'update "public"."revocation_lists"', 'afterCommit', 'done', EVERYWHERE],
+      ['the record', 'update "public"."credentials" set "revoked"', 'before', 'half', { ...EVERYWHERE, row: false }],
+      ['the record', 'update "public"."credentials" set "revoked"', 'atCommit', 'half', { ...EVERYWHERE, row: false }],
+      ['the record', 'update "public"."credentials" set "revoked"', 'afterCommit', 'done', EVERYWHERE],
+    ])('revoking with the connection cut at %s (%s, %s): %s', async (_name, statement, when, outcome, left) => {
+      const id = await issued()
       const undo = await cutAt(statement, when)
       const answer = await revoke(id)
       await undo()
-      return { id, answer, revoked: await count('credentials', `credential_id = '${credentialId}' and published_at is not null and revoked`) }
-    }
-    ;(postgres ? test : test.skip).each<[Moment]>([['before'], ['atCommit']])('revoking claims nothing when the connection is cut (%s)', async when => {
-      const { id, answer, revoked } = await revokeCutting('update "public"."credentials" set "revoked"', when)
-      expectUnconfirmed(answer)
-      expect(revoked).toBe(0)
+      if (outcome === 'done') expect(answer.status).toBe(200)
+      else (outcome === 'half' ? expectHalfDone : expectUnconfirmed)(answer)
+      expect(await seenAsRevoked(id)).toEqual(left)
       expect((await revoke(id)).status).toBe(200)
-    })
-    ;(postgres ? test : test.skip)('revoking is confirmed when only the answer of the database is lost', async () => {
-      const { answer, revoked } = await revokeCutting('update "public"."credentials" set "revoked"', 'afterCommit')
-      expect([answer.status, revoked]).toEqual([200, 1])
-    })
-    ;(postgres ? test : test.skip)('revoking is an error when the status list was not saved', async () => {
-      const { answer, revoked } = await revokeCutting('update "public"."revocation_lists"', 'atCommit')
-      expect([answer.status, answer.body.error?.details, revoked]).toEqual([500, { credentialRevoked: true }, 1])
+      expect(await seenAsRevoked(id)).toEqual(EVERYWHERE)
     })
   })
 
@@ -449,18 +500,21 @@ describe('outcome of a failed issuance', () => {
       ['before creating it', 'update "public"."revocation_lists"', 'before', { credentialCreated: false }, 0],
       ['while creating it', insert, 'before', {}, 0],
       ['when committing it', insert, 'atCommit', {}, 0],
+      ['while saving the evidence', 'insert into "public"."evidences"', 'before', { credentialCreated: true }, 1],
+      ['when committing the evidence', 'insert into "public"."evidences"', 'atCommit', { credentialCreated: true }, 1],
       ['while saving the signature', '"signed_credential" = $', 'before', { credentialCreated: true }, 1],
       ['when committing the signature', '"signed_credential" = $', 'atCommit', { credentialCreated: true }, 1],
     ])('%s', async (_name, statement, when, details, rows) => {
-      const { answer, ...left } = await during(cutAt(statement, when), () => post(ISSUE, request()))
+      const { answer, ...left } = await during(cutAt(statement, when), () => post(ISSUE, request({ evidence: [{ name: 'E' }] })))
       expect(answer.status).toBe(details.credentialCreated === false ? 400 : 500)
       expect(answer.body.error.details).toEqual(details)
       expectNoInternals(answer.text)
       expect(left).toEqual({ live: rows, signed: 0 })
     })
-    test.each([insert, '"signed_credential" = $'])('after committing %s: it is complete', async statement => {
-      const { answer, ...left } = await during(cutAt(statement, 'afterCommit'), () => post(ISSUE, request()))
+    test.each([insert, 'insert into "public"."evidences"', '"signed_credential" = $'])('after committing %s: it is complete', async statement => {
+      const { answer, ...left } = await during(cutAt(statement, 'afterCommit'), () => post(ISSUE, request({ evidence: [{ name: 'E' }] })))
       expect(answer.status).toBe(200)
+      expect(answer.body.openBadge.evidence).toEqual([expect.objectContaining({ name: 'E' })])
       expect(left).toEqual({ live: 1, signed: 1 })
     })
     test('while taking a scheduled item: it is never issued twice', async () => {

@@ -116,6 +116,7 @@ async function main() {
   // What a mail server answers: its own name and the mailbox.
   email.send = async message => {
     if (broken.has('email')) throw Object.assign(new Error(`550 5.1.1 <${message.to}>: Relay access denied on smtp.internal.lan:587`), { responseCode: 550 })
+    if (broken.has('slowEmail')) await new Promise(resolve => setTimeout(resolve, 300))
     return send(message)
   }
   breakable('signing', app.service('api::credential.open-badge'), 'serializeCredential')
@@ -166,6 +167,13 @@ async function main() {
       } else if (type === 'cut') {
         cut = data
         result = cuts
+      } else if (type === 'bit') {
+        // From the list as it is published, not from the credential.
+        const { statusList, statusListIndex } = await app.entityService.findOne('api::credential.credential', data, { populate: ['statusList'] })
+        const lists = app.service('api::revocation-list.revocation-list')
+        const list = await app.entityService.findOne('api::revocation-list.revocation-list', statusList.id, { populate: ['issuer'] })
+        const published = await lists.serializeCredential(list)
+        result = await lists.checkStatusInList({ encodedList: published.credentialSubject.encodedList }, statusListIndex)
       } else if (type === 'mark') {
         process.stdout.write(`${name}\n`)
         process.stderr.write(`${name}\n`)

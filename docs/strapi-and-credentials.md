@@ -141,10 +141,9 @@ frontend.
 
 ## Revocation
 
-`credential.revoke` (controller) flips `revoked: true` + `revocationReason`
-on the `credential` row, **and** also flips the credential's
-slot in its issuer's `revocation-list` via `revokeCredentialInStatusList`,
-if it has one — older credentials issued before status lists existed won't,
+`credential.revoke` (controller) flips the credential's slot in its issuer's
+`revocation-list` via `revokeCredentialInStatusList`, if it has one, and
+**then** `revoked: true` + `revocationReason` on the `credential` row — older credentials issued before status lists existed won't,
 in which case `revoked: true` alone is authoritative. `verifyCredential`
 checks both. `checkStatusInList` remains a simplified comma-separated-indices
 implementation rather than a real StatusList2021 GZIP+base64 bitstring — see
@@ -157,12 +156,18 @@ issuance time (`credential.ts`'s `issue()`, via
 `assignNextIndex`), and the serialized OBv3 credential now includes a
 `credentialStatus` (StatusList2021Entry) object pointing at it.
 
-If the row is marked as revoked but the status list cannot be updated, the
-answer is `500` with `error.details.credentialRevoked: true`; revoking again is
-safe and completes it. Any other unexpected failure is a `500` without that
-field: the credential may or may not be revoked. `400` is only for a request
-that was rejected before reading anything. A failing event or audit entry is logged and does not
-change the answer.
+The status list goes first because it is what other verifiers read:
+
+| What failed | Answer | What is left |
+|---|---|---|
+| The status list | `500`, no details | still valid everywhere |
+| The row, after the list was updated | `500` with `error.details.statusListUpdated: true` | other verifiers already reject it, and so does `/verify`, but `revoked` is still `false` |
+
+If the connection is cut, the first answer claims neither thing. Revoking again
+is always safe and completes whatever is missing, also for credentials that an
+earlier version left with `revoked: true` and an outdated list. `400` is only
+for a request that was rejected before writing anything. A failing event or
+audit entry is logged and does not change the answer.
 
 ## Webhooks
 
