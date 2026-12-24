@@ -113,6 +113,30 @@ if unset. `requireTLS` now defaults to `false` instead of `true`, since
 Mailhog doesn't support STARTTLS. See
 [known-issues-and-dev-notes.md](./known-issues-and-dev-notes.md) item 7.
 
+Two optional, neutral TLS variables are also supported without disabling TLS
+verification (there is no option to skip certificate checks):
+
+- `SMTP_TLS_CA_FILE` — path to a PEM file containing one or more X.509
+  certificates (for example, an institutional CA or a pinned self-signed
+  certificate). In Node.js `tls.connect`, setting `ca` **replaces** the default
+  system/Mozilla root CA store for SMTP connections rather than appending to it,
+  so only certificates chained to (or matching) that PEM are trusted. If the
+  variable is set and the file is missing, unreadable, empty, truncated, or not
+  a valid X.509 PEM certificate, startup fails immediately with a clear error
+  naming the variable and path (without printing file contents).
+- `SMTP_TLS_SERVERNAME` — expected server hostname (SNI and certificate CN/SAN
+  check) when connecting via an address that does not match the certificate.
+
+In the installed `nodemailer` (6.9.1), `providerOptions.tls` is forwarded
+verbatim to `tls.connect` on both `STARTTLS` (`secure: false`) and implicit TLS
+(`secure: true`, where `resolveHostname` preserves `tls.servername`).
+`requireTLS` only forces `STARTTLS` (failing with `ECONNECTION` if `EHLO` fails
+or `ETLS` if `STARTTLS` is rejected) and does not alter `tls` options. Set
+`SMTP_REQUIRE_TLS=true` (or `SMTP_SECURE=true`) so TLS is mandatory rather than
+opportunistic; otherwise, a server that omits `STARTTLS` would still be used in
+plaintext. When both variables are unset or empty, no `tls` key is added to
+`providerOptions`.
+
 ## The second, unused email code path was removed
 
 `src/backend/src/api/credential/services/notification.ts` used to define
