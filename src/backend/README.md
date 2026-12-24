@@ -54,7 +54,7 @@ Public content-API read routes (`GET /api/achievements`, `GET /api/achievements/
 
 - **Pagination:** default `25` on collection routes (`50` on `/creator/:creatorId` and `/:id/credentials`), clamped silently to a maximum of **`50`** per page (reflected in `meta.pagination`). Non-positive (`<= 0`, e.g. `limit=-1`) or malformed pagination values return `400`.
 - **Populate:** `populate=*` expands to a flat depth-1 allowlist (media scalars, allowed components, and public profile fields on `creator`/`endorser`). Nested media/component populates (such as `image.related`), polymorphic `on` fragments, `populate=deep`, and depth > 2 return `400`.
-- **Fields / Filters / Sort:** restricted to public scalar fields, allowed component fields, and public identity fields on `creator`/`endorser` (JSON columns such as `tags`, `type`, `claim` are excluded from filters/sort). Disallowed fields/relations return `400`.
+- **Fields / Filters / Sort:** restricted to public scalar fields, allowed component fields, and public identity fields on `creator`/`endorser`. JSON columns (`tags` on achievements; `type` and `claim` on endorsements) remain readable via `fields` and responses, but return `400` in `filters`/`sort` on both SQLite and PostgreSQL (avoiding engine-specific PostgreSQL `jsonb` `500` errors; no consumer filters by them). Disallowed fields/relations return `400`.
 - **Ignored parameters:** `locale`, `publicationState`, and unknown top-level query keys are ignored without error and are not forwarded to the database query.
 
 ### Revocation

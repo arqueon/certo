@@ -94,6 +94,15 @@ async function callerOwnsAchievement(strapi: any, ctx: any): Promise<boolean | n
   return callerOwnsCreator(strapi, ctx, existing.creator?.id)
 }
 
+const MAX_INT32 = 2_147_483_647
+
+function parsePositiveInt32(value: unknown): number | null {
+  const raw = String(value ?? '')
+  if (!/^[1-9]\d{0,9}$/.test(raw)) return null
+  const n = Number(raw)
+  return Number.isSafeInteger(n) && n <= MAX_INT32 ? n : null
+}
+
 function attachPublicCreator(sanitized: any, raw: any) {
   if (!sanitized || !raw || !('creator' in raw)) return sanitized
   return publicAchievement({ ...sanitized, creator: raw.creator })
@@ -214,8 +223,8 @@ export default factories.createCoreController('api::achievement.achievement', ({
   // Custom method to find achievement with paginated public credentials
   async findWithCredentials(ctx) {
     try {
-      const { id } = ctx.params
-      if (!id || !/^[1-9]\d*$/.test(String(id))) {
+      const id = parsePositiveInt32(ctx.params.id)
+      if (id === null) {
         return ctx.badRequest('Invalid achievement id parameter')
       }
       const pag = parsePublicPagination(ctx.query?.pagination, {
@@ -227,7 +236,7 @@ export default factories.createCoreController('api::achievement.achievement', ({
       const profileFields = availablePublicProfileFields(strapi)
       const scalarFields = [...achievementPublicQueryPolicy(strapi).scalarFields]
 
-      const achievement = await (strapi.entityService as any).findOne('api::achievement.achievement', Number(id), {
+      const achievement = await (strapi.entityService as any).findOne('api::achievement.achievement', id, {
         status: 'published',
         fields: scalarFields,
         populate: {
@@ -279,8 +288,8 @@ export default factories.createCoreController('api::achievement.achievement', ({
   // Custom method to find achievements by creator id with deterministic order & pagination
   async findByCreator(ctx) {
     try {
-      const { creatorId } = ctx.params
-      if (!creatorId || !/^[1-9]\d*$/.test(String(creatorId))) {
+      const creatorId = parsePositiveInt32(ctx.params.creatorId)
+      if (creatorId === null) {
         return ctx.badRequest('Invalid creatorId parameter')
       }
       const pag = parsePublicPagination(ctx.query?.pagination, {
@@ -298,7 +307,7 @@ export default factories.createCoreController('api::achievement.achievement', ({
       const { results: achievements, pagination } = await strapi.service('api::achievement.achievement').find({
         status: 'published',
         fields: scalarFields,
-        filters: { creator: { id: Number(creatorId) } },
+        filters: { creator: { id: creatorId } },
         sort: ['id:asc'],
         populate: {
           criteria: true,

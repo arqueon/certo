@@ -88,16 +88,23 @@ export default () => {
         ? `${apiUrl}/api/achievements/creator/${encodeURIComponent(creatorId)}`
         : `${apiUrl}/api/achievements`
       const pageSize = 50
+      const maxPages = 100
       const allBadges: Badge[] = []
+      const seenIds = new Set<string | number>()
       let page = 1
       let pageCount = 1
       let total = 0
 
-      // Walk every page so organizations with more than one page of
-      // achievements still see all of them in the issuer selector.
-      while (page <= pageCount && page <= 100) {
+      // Walk every page in deterministic id:asc order so organizations with
+      // multiple pages see every badge without duplicates or silent truncation.
+      while (page <= pageCount) {
+        if (page > maxPages) {
+          throw new Error(`Too many badge pages to load (exceeded ${maxPages} pages)`)
+        }
+
         const params = new URLSearchParams({
-          populate: '*',
+          'populate': '*',
+          ...(!creatorId ? { sort: 'id:asc' } : {}),
           'pagination[page]': String(page),
           'pagination[pageSize]': String(pageSize),
         })
@@ -118,17 +125,36 @@ export default () => {
 
         const payload = await response.json()
         const items: Badge[] = Array.isArray(payload?.data) ? payload.data : []
-        allBadges.push(...items)
+        for (const item of items) {
+          if (item?.id !== undefined && seenIds.has(item.id)) {
+            continue
+          }
+          if (item?.id !== undefined) {
+            seenIds.add(item.id)
+          }
+          allBadges.push(item)
+        }
 
         const pagination = payload?.meta?.pagination
-        if (pagination && typeof pagination.pageCount === 'number' && pagination.pageCount > 0) {
-          pageCount = pagination.pageCount
-          total = typeof pagination.total === 'number' ? pagination.total : allBadges.length
+        if (
+          !pagination
+          || typeof pagination.pageCount !== 'number'
+          || !Number.isInteger(pagination.pageCount)
+          || pagination.pageCount < 0
+          || (pagination.pageCount === 0 && items.length > 0)
+        ) {
+          throw new Error('Incomplete badge listing: missing pagination metadata')
         }
-        else {
-          total = allBadges.length
+
+        total = typeof pagination.total === 'number' ? pagination.total : allBadges.length
+        if (pagination.pageCount === 0) {
           break
         }
+        if (pagination.pageCount > maxPages) {
+          throw new Error(`Too many badge pages to load (exceeded ${maxPages} pages)`)
+        }
+
+        pageCount = pagination.pageCount
         page += 1
       }
 
@@ -138,7 +164,7 @@ export default () => {
           pagination: {
             page: 1,
             pageSize: allBadges.length,
-            pageCount: 1,
+            pageCount: allBadges.length > 0 ? 1 : 0,
             total,
           },
         },

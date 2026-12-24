@@ -290,66 +290,103 @@ describe('preparePublicQuery — evidences and endorsements', () => {
   })
 })
 
-describe('schema parity with public query allowlists (H4)', () => {
-  // Every attribute declared in these Strapi schemas must be accounted for:
-  // either explicitly allowed by the public policy OR explicitly listed below
-  // as private/excluded. Adding a new attribute to any schema fails this test
-  // until the author decides whether it should be public.
+describe('schema parity with public query allowlists (H4, R6)', () => {
+  // Bidirectional parity + privacy check:
+  // 1) Every schema attribute must be explicitly allowed OR excluded (catches new fields).
+  // 2) Every non-system field in the allowlist/excluded lists must still exist in the
+  //    schema (catches deleted/renamed fields).
+  // 3) No field allowed in the public policy may have `private: true` in the schema
+  //    (catches fields flipped to private).
   const srcRoot = path.resolve(__dirname, '../..')
-  const readAttrs = (relPath: string): string[] => {
-    const raw = JSON.parse(fs.readFileSync(path.join(srcRoot, relPath), 'utf8'))
-    return Object.keys(raw.attributes || {}).sort()
+  const SYSTEM_FIELDS = new Set(['id', 'documentId', 'createdAt', 'updatedAt', 'publishedAt'])
+  const readSchemaAttrs = (relPath: string): Record<string, any> =>
+    JSON.parse(fs.readFileSync(path.join(srcRoot, relPath), 'utf8')).attributes || {}
+
+  function assertModelParity(
+    model: string,
+    attrs: Record<string, any>,
+    publicFields: readonly string[],
+    excludedFields: readonly string[],
+    optionalPublic: readonly string[] = [],
+  ) {
+    const schemaNames = Object.keys(attrs)
+    const optionalSet = new Set(optionalPublic)
+    const publicSet = new Set(publicFields)
+    const excludedSet = new Set(excludedFields)
+    const accounted = new Set([...publicFields, ...excludedFields])
+
+    // Forward: every schema attribute is classified
+    for (const attr of schemaNames) {
+      expect({ model, attr, accounted: accounted.has(attr) }).toEqual({
+        model,
+        attr,
+        accounted: true,
+      })
+    }
+
+    // Reverse: every listed field (except Strapi system fields and optional instance fields) exists in schema
+    for (const field of [...publicFields, ...excludedFields]) {
+      if (SYSTEM_FIELDS.has(field) || optionalSet.has(field)) continue
+      expect({ model, field, existsInSchema: Object.prototype.hasOwnProperty.call(attrs, field) }).toEqual({
+        model,
+        field,
+        existsInSchema: true,
+      })
+    }
+
+    // Privacy: no public field is marked `private: true` in schema, and public/excluded never overlap
+    for (const field of publicFields) {
+      expect({ model, field, inExcluded: excludedSet.has(field) }).toEqual({
+        model,
+        field,
+        inExcluded: false,
+      })
+      if (Object.prototype.hasOwnProperty.call(attrs, field)) {
+        expect({ model, field, isPrivate: Boolean(attrs[field]?.private) }).toEqual({
+          model,
+          field,
+          isPrivate: false,
+        })
+      }
+    }
+
+    // Every excluded field that is absent from schema would have failed above; ensure publicSet isn't empty
+    expect(publicSet.size).toBeGreaterThan(0)
   }
 
-  it('accounts for every attribute on achievement, evidence, endorsement, and badge components', () => {
+  it('enforces bidirectional parity and non-private checks on achievement, evidence, endorsement, and badge components', () => {
     const achPolicy = achievementPublicQueryPolicy()
-    const achExcluded = ['credentials', 'metadata0023']
-    const achAccounted = new Set([...achPolicy.scalarFields, ...Object.keys(achPolicy.populate), ...achExcluded])
-    for (const attr of readAttrs('api/achievement/content-types/achievement/schema.json')) {
-      expect({ model: 'achievement', attr, accounted: achAccounted.has(attr) }).toEqual({
-        model: 'achievement',
-        attr,
-        accounted: true,
-      })
-    }
+    assertModelParity(
+      'achievement',
+      readSchemaAttrs('api/achievement/content-types/achievement/schema.json'),
+      [...achPolicy.scalarFields, ...Object.keys(achPolicy.populate)],
+      ['credentials', 'metadata0023'],
+    )
 
     const evPolicy = evidencePublicQueryPolicy()
-    const evExcluded = ['credential']
-    const evAccounted = new Set([...evPolicy.scalarFields, ...Object.keys(evPolicy.populate), ...evExcluded])
-    for (const attr of readAttrs('api/evidence/content-types/evidence/schema.json')) {
-      expect({ model: 'evidence', attr, accounted: evAccounted.has(attr) }).toEqual({
-        model: 'evidence',
-        attr,
-        accounted: true,
-      })
-    }
+    assertModelParity(
+      'evidence',
+      readSchemaAttrs('api/evidence/content-types/evidence/schema.json'),
+      [...evPolicy.scalarFields, ...Object.keys(evPolicy.populate)],
+      ['credential'],
+    )
 
     const endPolicy = endorsementPublicQueryPolicy()
-    const endAccounted = new Set([...endPolicy.scalarFields, ...Object.keys(endPolicy.populate)])
-    for (const attr of readAttrs('api/endorsement/content-types/endorsement/schema.json')) {
-      expect({ model: 'endorsement', attr, accounted: endAccounted.has(attr) }).toEqual({
-        model: 'endorsement',
-        attr,
-        accounted: true,
-      })
-    }
+    assertModelParity(
+      'endorsement',
+      readSchemaAttrs('api/endorsement/content-types/endorsement/schema.json'),
+      [...endPolicy.scalarFields, ...Object.keys(endPolicy.populate)],
+      [],
+    )
 
-    // Badge components
-    expect(readAttrs('components/badge/criteria.json')).toEqual(
-      achPolicy.populate.criteria.fields.filter((f) => f !== 'id').sort(),
-    )
-    expect(readAttrs('components/badge/alignment.json')).toEqual(
-      achPolicy.populate.alignment.fields.filter((f) => f !== 'id').sort(),
-    )
-    expect(readAttrs('components/badge/skill.json')).toEqual(
-      achPolicy.populate.skills.fields.filter((f) => f !== 'id').sort(),
-    )
-    expect(readAttrs('components/badge/proof.json')).toEqual(
-      endPolicy.populate.proof.fields.filter((f) => f !== 'id').sort(),
-    )
+    // Badge components (bidirectional + non-private)
+    assertModelParity('badge.criteria', readSchemaAttrs('components/badge/criteria.json'), achPolicy.populate.criteria.fields, [])
+    assertModelParity('badge.alignment', readSchemaAttrs('components/badge/alignment.json'), achPolicy.populate.alignment.fields, [])
+    assertModelParity('badge.skill', readSchemaAttrs('components/badge/skill.json'), achPolicy.populate.skills.fields, [])
+    assertModelParity('badge.proof', readSchemaAttrs('components/badge/proof.json'), endPolicy.populate.proof.fields, [])
   })
 
-  it('accounts for every attribute on profile and plugin::upload.file', () => {
+  it('enforces bidirectional parity and non-private checks on profile and plugin::upload.file', () => {
     const profileExcluded = [
       'email',
       'telephone',
@@ -362,25 +399,21 @@ describe('schema parity with public query allowlists (H4)', () => {
       'receivedCredentials',
       'revocationLists',
     ]
-    const profileAccounted = new Set([...PROFILE_FIELDS, ...profileExcluded])
-    for (const attr of readAttrs('api/profile/content-types/profile/schema.json')) {
-      expect({ model: 'profile', attr, accounted: profileAccounted.has(attr) }).toEqual({
-        model: 'profile',
-        attr,
-        accounted: true,
-      })
-    }
+    // `didSlug` exists on certo-trama and is optional on base certo.
+    assertModelParity(
+      'profile',
+      readSchemaAttrs('api/profile/content-types/profile/schema.json'),
+      PROFILE_FIELDS,
+      profileExcluded,
+      ['didSlug'],
+    )
 
     const uploadFile = require(path.resolve(srcRoot, '../node_modules/@strapi/upload/dist/server/content-types/file.js'))
-    const fileAttrs = Object.keys(uploadFile.schema.attributes)
-    const mediaExcluded = ['related', 'folder', 'folderPath']
-    const mediaAccounted = new Set([...PUBLIC_MEDIA_FIELDS, ...mediaExcluded])
-    for (const attr of fileAttrs) {
-      expect({ model: 'plugin::upload.file', attr, accounted: mediaAccounted.has(attr) }).toEqual({
-        model: 'plugin::upload.file',
-        attr,
-        accounted: true,
-      })
-    }
+    assertModelParity(
+      'plugin::upload.file',
+      uploadFile.schema.attributes,
+      PUBLIC_MEDIA_FIELDS,
+      ['related', 'folder', 'folderPath'],
+    )
   })
 })

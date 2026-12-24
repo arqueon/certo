@@ -315,14 +315,18 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     expect(ownerPrivate.body.data.name).toBe('Evidencia Privada PQ')
     expect(ownerPrivate.body.data.image?.related).toBeUndefined()
 
-    // Non-numeric id on helper routes returns clean 400 with no database error details (H5)
+    // Non-numeric or out-of-range (int32 overflow) ids on helper routes return clean 400, never 500 (H5, R5)
     for (const badUrl of [
       '/api/achievements/creator/not-a-number',
       `/api/achievements/${env.achievement0.documentId}/credentials`,
+      '/api/achievements/creator/99999999999999999999',
+      '/api/achievements/99999999999999999999/credentials',
+      '/api/achievements/creator/2147483648',
+      '/api/achievements/2147483648/credentials',
     ]) {
       const bad = await getJson(badUrl)
-      expect(bad.status).toBe(400)
-      expect(bad.text).not.toMatch(/22P02|pg_strtoint|sqlite|syntax error/i)
+      expect({ badUrl, status: bad.status }).toEqual({ badUrl, status: 400 })
+      expect(bad.text).not.toMatch(/22P02|22003|pg_strtoint|sqlite|syntax error/i)
     }
   })
 
@@ -349,6 +353,23 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     expect(new Set(seenAchIds).size).toBe(205)
     for (let i = 1; i < seenAchIds.length; i++) {
       expect(seenAchIds[i]).toBeGreaterThan(seenAchIds[i - 1])
+    }
+
+    // Paginating /api/achievements with sort=id:asc (as ApiClient.getAvailableBadges does)
+    // yields all 205 achievements in strict id:asc order with zero duplicates or gaps (R1)
+    const seenListIds: number[] = []
+    for (let p = 1; p <= 5; p++) {
+      const res = await getJson(
+        `/api/achievements?populate=*&filters[publishedAt][$notNull]=true&sort=id:asc&pagination[page]=${p}&pagination[pageSize]=50`,
+      )
+      expect(res.status).toBe(200)
+      expect(res.body.meta.pagination.total).toBe(205)
+      seenListIds.push(...res.body.data.map((a: any) => a.id))
+    }
+    expect(seenListIds).toHaveLength(205)
+    expect(new Set(seenListIds).size).toBe(205)
+    for (let i = 1; i < seenListIds.length; i++) {
+      expect(seenListIds[i]).toBeGreaterThan(seenListIds[i - 1])
     }
 
     // 63 public credentials (including both NULL rows, excluding the `false` row) across 2 pages (50+13)
