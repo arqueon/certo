@@ -7,10 +7,12 @@ import { factories } from '@strapi/strapi'
 import { isPublicCredential, publicVerification } from '../../credential/services/holder-access'
 import { narrowCreatorPopulate, publicAchievement } from '../../../utils/public-profile'
 import {
+  PUBLIC_LINK_ACTIVE_FILTER,
   PUBLIC_MAX_PAGE_SIZE,
   PUBLIC_MEDIA_FIELDS,
   achievementPublicQueryPolicy,
   availablePublicProfileFields,
+  parsePublicPagination,
   preparePublicQuery,
   withPreparedQuery,
 } from '../../../utils/public-query'
@@ -209,14 +211,23 @@ export default factories.createCoreController('api::achievement.achievement', ({
     }
   },
   
-  // Custom method to find achievement with credentials
+  // Custom method to find achievement with paginated public credentials
   async findWithCredentials(ctx) {
     try {
       const { id } = ctx.params
+      if (!id || !/^[1-9]\d*$/.test(String(id))) {
+        return ctx.badRequest('Invalid achievement id parameter')
+      }
+      const pag = parsePublicPagination(ctx.query?.pagination, {
+        defaultPageSize: PUBLIC_MAX_PAGE_SIZE,
+        maxPageSize: PUBLIC_MAX_PAGE_SIZE,
+      })
+      if (!pag.ok) return ctx.badRequest(pag.error)
+
       const profileFields = availablePublicProfileFields(strapi)
       const scalarFields = [...achievementPublicQueryPolicy(strapi).scalarFields]
 
-      const achievement = await (strapi.entityService as any).findOne('api::achievement.achievement', id, {
+      const achievement = await (strapi.entityService as any).findOne('api::achievement.achievement', Number(id), {
         status: 'published',
         fields: scalarFields,
         populate: {
@@ -230,39 +241,65 @@ export default factories.createCoreController('api::achievement.achievement', ({
         return ctx.notFound('Achievement not found')
       }
 
+      const credFilters = {
+        $and: [
+          { achievement: { id: achievement.id } },
+          PUBLIC_LINK_ACTIVE_FILTER,
+        ],
+      }
+      const pageSize = pag.pagination?.pageSize ?? pag.pagination?.limit ?? PUBLIC_MAX_PAGE_SIZE
+      const page = pag.pagination?.page ?? 1
+      const start = pag.pagination?.start ?? (page - 1) * pageSize
+      const total = await strapi.documents('api::credential.credential').count({
+        filters: credFilters as any,
+      })
       const rawCredentials = await (strapi.entityService as any).findMany('api::credential.credential', {
         status: 'published',
-        filters: {
-          achievement: { id: achievement.id },
-          publicLinkActive: { $ne: false },
-        },
+        filters: credFilters,
+        sort: ['id:asc'],
         populate: { recipient: { fields: ['id', 'name'] } },
-        limit: PUBLIC_MAX_PAGE_SIZE,
+        start,
+        limit: pageSize,
       })
+      const pagination = pag.pagination?.start !== undefined || pag.pagination?.limit !== undefined
+        ? { start, limit: pageSize, total }
+        : { page, pageSize, pageCount: Math.ceil(total / pageSize), total }
 
       achievement.creator = publicAchievement(achievement).creator
       achievement.credentials = (rawCredentials || []).filter(isPublicCredential)
         .map((rawCredential: any) => publicVerification({ rawCredential }).rawCredential)
       ctx.set('Cache-Control', 'no-store')
-      return { data: achievement }
+      return { data: achievement, meta: { pagination } }
     } catch (err) {
-      ctx.badRequest('Error fetching achievement', { error: err })
+      strapi.log.error(`[achievement.findWithCredentials] Error: ${(err as Error)?.message || err}`)
+      return ctx.internalServerError('Error fetching achievement credentials')
     }
   },
 
-  // Custom method to find achievements by creator id
+  // Custom method to find achievements by creator id with deterministic order & pagination
   async findByCreator(ctx) {
     try {
       const { creatorId } = ctx.params
       if (!creatorId || !/^[1-9]\d*$/.test(String(creatorId))) {
         return ctx.badRequest('Invalid creatorId parameter')
       }
+      const pag = parsePublicPagination(ctx.query?.pagination, {
+        defaultPageSize: PUBLIC_MAX_PAGE_SIZE,
+        maxPageSize: PUBLIC_MAX_PAGE_SIZE,
+      })
+      if (!pag.ok) return ctx.badRequest(pag.error)
+
       const profileFields = availablePublicProfileFields(strapi)
       const scalarFields = [...achievementPublicQueryPolicy(strapi).scalarFields]
-      const achievements = await (strapi.entityService as any).findMany('api::achievement.achievement', {
+      const paginationParams = pag.pagination
+        ? pag.pagination
+        : { page: 1, pageSize: PUBLIC_MAX_PAGE_SIZE }
+
+      const { results: achievements, pagination } = await strapi.service('api::achievement.achievement').find({
         status: 'published',
         fields: scalarFields,
         filters: { creator: { id: Number(creatorId) } },
+        sort: ['id:asc'],
         populate: {
           criteria: true,
           image: { fields: [...PUBLIC_MEDIA_FIELDS] },
@@ -270,11 +307,12 @@ export default factories.createCoreController('api::achievement.achievement', ({
           skills: true,
           creator: { fields: profileFields, populate: { image: { fields: ['url'] } } },
         },
-        limit: 200,
+        pagination: paginationParams,
       })
-      return { data: achievements.map(publicAchievement) }
+      return { data: (achievements || []).map(publicAchievement), meta: { pagination } }
     } catch (err) {
-      ctx.badRequest('Error fetching achievements by creator', { error: err })
+      strapi.log.error(`[achievement.findByCreator] Error: ${(err as Error)?.message || err}`)
+      return ctx.internalServerError('Error fetching achievements by creator')
     }
   }
 }))

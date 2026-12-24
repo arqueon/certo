@@ -1,11 +1,16 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import {
   PUBLIC_DEFAULT_PAGE_SIZE,
   PUBLIC_MAX_PAGE_SIZE,
+  PUBLIC_MEDIA_FIELDS,
   achievementPublicQueryPolicy,
   endorsementPublicQueryPolicy,
   evidencePublicQueryPolicy,
+  parsePublicPagination,
   preparePublicQuery,
 } from '../public-query'
+import { PROFILE_FIELDS } from '../public-profile'
 
 const basePolicy = () => achievementPublicQueryPolicy()
 const tramaStrapi = {
@@ -17,11 +22,12 @@ describe('preparePublicQuery — achievements', () => {
     expect(preparePublicQuery({}, basePolicy())).toEqual({ ok: true, query: {} })
 
     // consola comprobarCreador
-    const creador = preparePublicQuery(
-      { filters: { id: { $eq: '5' } }, fields: ['id'], populate: { creator: { fields: ['id'] } } },
-      basePolicy(),
-    )
-    expect(creador).toEqual({
+    expect(
+      preparePublicQuery(
+        { filters: { id: { $eq: '5' } }, fields: ['id'], populate: { creator: { fields: ['id'] } } },
+        basePolicy(),
+      ),
+    ).toEqual({
       ok: true,
       query: {
         filters: { id: { $eq: '5' } },
@@ -31,11 +37,12 @@ describe('preparePublicQuery — achievements', () => {
     })
 
     // consola imagenDeAchievement
-    const imagen = preparePublicQuery(
-      { filters: { id: { $eq: '5' } }, fields: ['id'], populate: { image: { fields: ['id'] } } },
-      basePolicy(),
-    )
-    expect(imagen).toEqual({
+    expect(
+      preparePublicQuery(
+        { filters: { id: { $eq: '5' } }, fields: ['id'], populate: { image: { fields: ['id'] } } },
+        basePolicy(),
+      ),
+    ).toEqual({
       ok: true,
       query: {
         filters: { id: { $eq: '5' } },
@@ -64,22 +71,53 @@ describe('preparePublicQuery — achievements', () => {
     })
   })
 
+  it('ignores locale, publicationState, and unknown top-level keys without 400 or forwarding (H3)', () => {
+    const res = preparePublicQuery(
+      {
+        locale: 'es',
+        publicationState: 'live',
+        _: '1734990000',
+        unknownParam: 'ignored',
+        fields: ['id'],
+      },
+      basePolicy(),
+    )
+    expect(res).toEqual({ ok: true, query: { fields: ['id'] } })
+  })
+
+  it('keeps validated filters on single-item routes instead of silently discarding them (H3)', () => {
+    const singleOk = preparePublicQuery(
+      { populate: '*', pagination: { pageSize: '100' }, filters: { name: { $eq: 'zzz' } } },
+      basePolicy(),
+      { single: true },
+    )
+    expect(singleOk.ok).toBe(true)
+    expect(singleOk.query?.pagination).toBeUndefined()
+    expect(singleOk.query?.filters).toEqual({ name: { $eq: 'zzz' } })
+
+    const singleBadFilter = preparePublicQuery(
+      { filters: { creator: { email: { $eq: 'a@b.c' } } } },
+      basePolicy(),
+      { single: true },
+    )
+    expect(singleBadFilter.ok).toBe(false)
+  })
+
   it('includes didSlug automatically when profile schema declares it (certo-trama)', () => {
     const res = preparePublicQuery({ populate: '*' }, achievementPublicQueryPolicy(tramaStrapi))
     expect(res.ok).toBe(true)
     expect(res.query?.populate.creator.fields).toContain('didSlug')
 
-    const filterRes = preparePublicQuery(
-      { filters: { creator: { didSlug: { $eq: 'org-a' } } } },
-      achievementPublicQueryPolicy(tramaStrapi),
-    )
-    expect(filterRes.ok).toBe(true)
+    expect(
+      preparePublicQuery(
+        { filters: { creator: { didSlug: { $eq: 'org-a' } } } },
+        achievementPublicQueryPolicy(tramaStrapi),
+      ).ok,
+    ).toBe(true)
 
-    const filterOnBase = preparePublicQuery(
-      { filters: { creator: { didSlug: { $eq: 'org-a' } } } },
-      basePolicy(),
-    )
-    expect(filterOnBase.ok).toBe(false)
+    expect(
+      preparePublicQuery({ filters: { creator: { didSlug: { $eq: 'org-a' } } } }, basePolicy()).ok,
+    ).toBe(false)
   })
 
   it('rejects populate=deep, polymorphic on, media nesting, array dot-paths, and private relations', () => {
@@ -116,20 +154,19 @@ describe('preparePublicQuery — achievements', () => {
   })
 
   it('preserves PR #52 narrowing for direct creator sub-fields and level-2 creator populates', () => {
-    const res1 = preparePublicQuery(
-      { populate: { creator: { fields: ['email', 'telephone'], populate: ['owner', 'publicKey'] } } },
-      basePolicy(),
-    )
-    expect(res1).toEqual({
+    expect(
+      preparePublicQuery(
+        { populate: { creator: { fields: ['email', 'telephone'], populate: ['owner', 'publicKey'] } } },
+        basePolicy(),
+      ),
+    ).toEqual({
       ok: true,
       query: { populate: { creator: { fields: ['id'] } } },
     })
 
-    const res2 = preparePublicQuery(
-      { populate: { creator: { populate: '*' } } },
-      basePolicy(),
-    )
-    expect(res2).toEqual({
+    expect(
+      preparePublicQuery({ populate: { creator: { populate: '*' } } }, basePolicy()),
+    ).toEqual({
       ok: true,
       query: {
         populate: {
@@ -141,11 +178,9 @@ describe('preparePublicQuery — achievements', () => {
       },
     })
 
-    const res3 = preparePublicQuery(
-      { populate: ['creator.owner', 'creator.publicKey'] },
-      basePolicy(),
-    )
-    expect(res3).toEqual({
+    expect(
+      preparePublicQuery({ populate: ['creator.owner', 'creator.publicKey'] }, basePolicy()),
+    ).toEqual({
       ok: true,
       query: {
         populate: {
@@ -155,15 +190,17 @@ describe('preparePublicQuery — achievements', () => {
     })
   })
 
-  it('validates fields, filters, and sort on relations', () => {
+  it('validates fields, filters (excluding JSON tags), and sort on relations (H5)', () => {
     // Allowed
-    expect(preparePublicQuery({ fields: ['id', 'name'] }, basePolicy()).ok).toBe(true)
+    expect(preparePublicQuery({ fields: ['id', 'name', 'tags'] }, basePolicy()).ok).toBe(true)
     expect(preparePublicQuery({ filters: { creator: { name: { $containsi: 'org' } } } }, basePolicy()).ok).toBe(true)
     expect(preparePublicQuery({ filters: { $or: [{ id: { $eq: 1 } }, { name: { $eq: 'A' } }] } }, basePolicy()).ok).toBe(true)
     expect(preparePublicQuery({ sort: 'creator.name:asc' }, basePolicy()).ok).toBe(true)
     expect(preparePublicQuery({ sort: { creator: { name: 'desc' } } }, basePolicy()).ok).toBe(true)
 
-    // Blocked
+    // Blocked (including JSON `tags` filter/sort which would 500 on PostgreSQL)
+    expect(preparePublicQuery({ filters: { tags: { $contains: 'pq' } } }, basePolicy()).ok).toBe(false)
+    expect(preparePublicQuery({ sort: 'tags:asc' }, basePolicy()).ok).toBe(false)
     expect(preparePublicQuery({ fields: ['metadata0023'] }, basePolicy()).ok).toBe(false)
     expect(preparePublicQuery({ fields: ['credentials'] }, basePolicy()).ok).toBe(false)
     expect(preparePublicQuery({ filters: { image: { related: { id: { $gt: 0 } } } } }, basePolicy()).ok).toBe(false)
@@ -179,34 +216,21 @@ describe('preparePublicQuery — achievements', () => {
   })
 
   it('clamps pageSize and limit to PUBLIC_MAX_PAGE_SIZE and rejects invalid/negative pagination', () => {
-    const clampedPage = preparePublicQuery(
-      { pagination: { page: '2', pageSize: '100' } },
-      basePolicy(),
-    )
-    expect(clampedPage).toEqual({
+    expect(parsePublicPagination({ page: '2', pageSize: '100' })).toEqual({
       ok: true,
-      query: { pagination: { page: 2, pageSize: PUBLIC_MAX_PAGE_SIZE } },
+      pagination: { page: 2, pageSize: PUBLIC_MAX_PAGE_SIZE },
     })
 
-    const clampedLimit = preparePublicQuery(
-      { pagination: { start: '0', limit: '500' } },
-      basePolicy(),
-    )
-    expect(clampedLimit).toEqual({
+    expect(parsePublicPagination({ start: '0', limit: '500' })).toEqual({
       ok: true,
-      query: { pagination: { start: 0, limit: PUBLIC_MAX_PAGE_SIZE } },
+      pagination: { start: 0, limit: PUBLIC_MAX_PAGE_SIZE },
     })
 
-    const startWithoutLimit = preparePublicQuery(
-      { pagination: { start: '10' } },
-      basePolicy(),
-    )
-    expect(startWithoutLimit).toEqual({
+    expect(parsePublicPagination({ start: '10' })).toEqual({
       ok: true,
-      query: { pagination: { start: 10, limit: PUBLIC_DEFAULT_PAGE_SIZE } },
+      pagination: { start: 10, limit: PUBLIC_DEFAULT_PAGE_SIZE },
     })
 
-    // Rejected pagination values
     for (const pagination of [
       { limit: '-1' },
       { limit: '0' },
@@ -218,26 +242,8 @@ describe('preparePublicQuery — achievements', () => {
       { pageSize: ['10', '100'] },
       { unknown: '1' },
     ]) {
-      expect(preparePublicQuery({ pagination }, basePolicy()).ok).toBe(false)
+      expect(parsePublicPagination(pagination).ok).toBe(false)
     }
-  })
-
-  it('strips pagination/filters/sort on single-item routes while still rejecting forbidden filters/sort', () => {
-    const singleOk = preparePublicQuery(
-      { populate: '*', pagination: { pageSize: '100' }, filters: { id: { $eq: 1 } } },
-      basePolicy(),
-      { single: true },
-    )
-    expect(singleOk.ok).toBe(true)
-    expect(singleOk.query?.pagination).toBeUndefined()
-    expect(singleOk.query?.filters).toBeUndefined()
-
-    const singleBadFilter = preparePublicQuery(
-      { filters: { creator: { email: { $eq: 'a@b.c' } } } },
-      basePolicy(),
-      { single: true },
-    )
-    expect(singleBadFilter.ok).toBe(false)
   })
 })
 
@@ -250,20 +256,13 @@ describe('preparePublicQuery — evidences and endorsements', () => {
     expect(
       preparePublicQuery({ populate: { image: { populate: { related: { populate: '*' } } } } }, evidencePublicQueryPolicy()).ok,
     ).toBe(false)
-    expect(
-      preparePublicQuery({ populate: { credential: 'true' } }, evidencePublicQueryPolicy()).ok,
-    ).toBe(false)
-    expect(
-      preparePublicQuery({ filters: { credential: { id: { $gt: 0 } } } }, evidencePublicQueryPolicy()).ok,
-    ).toBe(false)
-    expect(
-      preparePublicQuery({ sort: 'image.name:asc' }, evidencePublicQueryPolicy()).ok,
-    ).toBe(false)
+    expect(preparePublicQuery({ populate: { credential: 'true' } }, evidencePublicQueryPolicy()).ok).toBe(false)
+    expect(preparePublicQuery({ filters: { credential: { id: { $gt: 0 } } } }, evidencePublicQueryPolicy()).ok).toBe(false)
+    expect(preparePublicQuery({ sort: 'image.name:asc' }, evidencePublicQueryPolicy()).ok).toBe(false)
   })
 
-  it('enforces endorsement allowlist (proof + public endorser only, no private email filter/sort or deep nesting)', () => {
-    const star = preparePublicQuery({ populate: '*' }, endorsementPublicQueryPolicy())
-    expect(star).toEqual({
+  it('enforces endorsement allowlist (proof + public endorser only, JSON fields excluded from filters)', () => {
+    expect(preparePublicQuery({ populate: '*' }, endorsementPublicQueryPolicy())).toEqual({
       ok: true,
       query: {
         populate: {
@@ -272,6 +271,8 @@ describe('preparePublicQuery — evidences and endorsements', () => {
         },
       },
     })
+    expect(preparePublicQuery({ filters: { type: { $contains: 'Endorsement' } } }, endorsementPublicQueryPolicy()).ok).toBe(false)
+    expect(preparePublicQuery({ filters: { claim: { $contains: 'x' } } }, endorsementPublicQueryPolicy()).ok).toBe(false)
     expect(
       preparePublicQuery(
         { populate: { endorser: { populate: { image: { populate: { related: { populate: '*' } } } } } } },
@@ -284,11 +285,102 @@ describe('preparePublicQuery — evidences and endorsements', () => {
         endorsementPublicQueryPolicy(),
       ).ok,
     ).toBe(false)
-    expect(
-      preparePublicQuery({ filters: { endorser: { email: { $contains: '@' } } } }, endorsementPublicQueryPolicy()).ok,
-    ).toBe(false)
-    expect(
-      preparePublicQuery({ sort: 'endorser.email:asc' }, endorsementPublicQueryPolicy()).ok,
-    ).toBe(false)
+    expect(preparePublicQuery({ filters: { endorser: { email: { $contains: '@' } } } }, endorsementPublicQueryPolicy()).ok).toBe(false)
+    expect(preparePublicQuery({ sort: 'endorser.email:asc' }, endorsementPublicQueryPolicy()).ok).toBe(false)
+  })
+})
+
+describe('schema parity with public query allowlists (H4)', () => {
+  // Every attribute declared in these Strapi schemas must be accounted for:
+  // either explicitly allowed by the public policy OR explicitly listed below
+  // as private/excluded. Adding a new attribute to any schema fails this test
+  // until the author decides whether it should be public.
+  const srcRoot = path.resolve(__dirname, '../..')
+  const readAttrs = (relPath: string): string[] => {
+    const raw = JSON.parse(fs.readFileSync(path.join(srcRoot, relPath), 'utf8'))
+    return Object.keys(raw.attributes || {}).sort()
+  }
+
+  it('accounts for every attribute on achievement, evidence, endorsement, and badge components', () => {
+    const achPolicy = achievementPublicQueryPolicy()
+    const achExcluded = ['credentials', 'metadata0023']
+    const achAccounted = new Set([...achPolicy.scalarFields, ...Object.keys(achPolicy.populate), ...achExcluded])
+    for (const attr of readAttrs('api/achievement/content-types/achievement/schema.json')) {
+      expect({ model: 'achievement', attr, accounted: achAccounted.has(attr) }).toEqual({
+        model: 'achievement',
+        attr,
+        accounted: true,
+      })
+    }
+
+    const evPolicy = evidencePublicQueryPolicy()
+    const evExcluded = ['credential']
+    const evAccounted = new Set([...evPolicy.scalarFields, ...Object.keys(evPolicy.populate), ...evExcluded])
+    for (const attr of readAttrs('api/evidence/content-types/evidence/schema.json')) {
+      expect({ model: 'evidence', attr, accounted: evAccounted.has(attr) }).toEqual({
+        model: 'evidence',
+        attr,
+        accounted: true,
+      })
+    }
+
+    const endPolicy = endorsementPublicQueryPolicy()
+    const endAccounted = new Set([...endPolicy.scalarFields, ...Object.keys(endPolicy.populate)])
+    for (const attr of readAttrs('api/endorsement/content-types/endorsement/schema.json')) {
+      expect({ model: 'endorsement', attr, accounted: endAccounted.has(attr) }).toEqual({
+        model: 'endorsement',
+        attr,
+        accounted: true,
+      })
+    }
+
+    // Badge components
+    expect(readAttrs('components/badge/criteria.json')).toEqual(
+      achPolicy.populate.criteria.fields.filter((f) => f !== 'id').sort(),
+    )
+    expect(readAttrs('components/badge/alignment.json')).toEqual(
+      achPolicy.populate.alignment.fields.filter((f) => f !== 'id').sort(),
+    )
+    expect(readAttrs('components/badge/skill.json')).toEqual(
+      achPolicy.populate.skills.fields.filter((f) => f !== 'id').sort(),
+    )
+    expect(readAttrs('components/badge/proof.json')).toEqual(
+      endPolicy.populate.proof.fields.filter((f) => f !== 'id').sort(),
+    )
+  })
+
+  it('accounts for every attribute on profile and plugin::upload.file', () => {
+    const profileExcluded = [
+      'email',
+      'telephone',
+      'image', // exposed selectively via creator/endorser.populate.image.url
+      'publicKey',
+      'profileType',
+      'owner',
+      'createdAchievements',
+      'issuedCredentials',
+      'receivedCredentials',
+      'revocationLists',
+    ]
+    const profileAccounted = new Set([...PROFILE_FIELDS, ...profileExcluded])
+    for (const attr of readAttrs('api/profile/content-types/profile/schema.json')) {
+      expect({ model: 'profile', attr, accounted: profileAccounted.has(attr) }).toEqual({
+        model: 'profile',
+        attr,
+        accounted: true,
+      })
+    }
+
+    const uploadFile = require(path.resolve(srcRoot, '../node_modules/@strapi/upload/dist/server/content-types/file.js'))
+    const fileAttrs = Object.keys(uploadFile.schema.attributes)
+    const mediaExcluded = ['related', 'folder', 'folderPath']
+    const mediaAccounted = new Set([...PUBLIC_MEDIA_FIELDS, ...mediaExcluded])
+    for (const attr of fileAttrs) {
+      expect({ model: 'plugin::upload.file', attr, accounted: mediaAccounted.has(attr) }).toEqual({
+        model: 'plugin::upload.file',
+        attr,
+        accounted: true,
+      })
+    }
   })
 })

@@ -1,11 +1,17 @@
 /** Public evidence must not reveal a credential whose holder restricted it. */
 import { factories } from '@strapi/strapi'
-import { evidencePublicQueryPolicy, preparePublicQuery, withPreparedQuery } from '../../../utils/public-query'
+import {
+  PUBLIC_LINK_ACTIVE_FILTER,
+  PUBLIC_RECIPIENT_NAME_FILTER,
+  evidencePublicQueryPolicy,
+  preparePublicQuery,
+  withPreparedQuery,
+} from '../../../utils/public-query'
 
 function visibilityFilter(ctx: any) {
   const visible: any[] = [
     { credential: { $null: true } },
-    { credential: { publicLinkActive: { $ne: false }, publicRecipientName: { $ne: false } } },
+    { credential: { $and: [PUBLIC_LINK_ACTIVE_FILTER, PUBLIC_RECIPIENT_NAME_FILTER] } },
   ]
   if (ctx.state.user) visible.push(
     { credential: { recipient: { owner: { id: ctx.state.user.id } } } },
@@ -36,7 +42,13 @@ export default factories.createCoreController('api::evidence.evidence', ({ strap
     const query = await this.sanitizeQuery(queryCtx)
     const { results } = await strapi.service('api::evidence.evidence').find({
       ...query,
-      filters: { $and: [{ documentId: ctx.params.id }, visibilityFilter(ctx)] },
+      filters: {
+        $and: [
+          { documentId: ctx.params.id },
+          ...(query.filters ? [query.filters] : []),
+          visibilityFilter(ctx),
+        ],
+      },
       pagination: { pageSize: 1 },
     })
     ctx.set('Cache-Control', 'no-store')

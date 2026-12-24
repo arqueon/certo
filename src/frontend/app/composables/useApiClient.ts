@@ -84,27 +84,65 @@ export default () => {
   async function getAvailableBadges(creatorId?: string): Promise<StrapiResponse<Badge[]>> {
     try {
       const headers = await getHeaders()
-      let url = `${apiUrl}/api/achievements?populate=*`
-      if (creatorId) {
-        url = `${apiUrl}/api/achievements/creator/${creatorId}?populate=*`
-      }
-      const response = await fetch(url, {
-        headers,
-        credentials: 'include' // Include cookies if needed
-      })
+      const basePath = creatorId
+        ? `${apiUrl}/api/achievements/creator/${encodeURIComponent(creatorId)}`
+        : `${apiUrl}/api/achievements`
+      const pageSize = 50
+      const allBadges: Badge[] = []
+      let page = 1
+      let pageCount = 1
+      let total = 0
 
-      if (!response.ok) {
-        const errorText = await response.text()
-        console.error('Failed to fetch badges:', {
-          status: response.status,
-          statusText: response.statusText,
-          error: errorText
+      // Walk every page so organizations with more than one page of
+      // achievements still see all of them in the issuer selector.
+      while (page <= pageCount && page <= 100) {
+        const params = new URLSearchParams({
+          populate: '*',
+          'pagination[page]': String(page),
+          'pagination[pageSize]': String(pageSize),
         })
-        throw new Error(`Failed to fetch badges: ${response.status} ${response.statusText}`)
+        const response = await fetch(`${basePath}?${params.toString()}`, {
+          headers,
+          credentials: 'include' // Include cookies if needed
+        })
+
+        if (!response.ok) {
+          const errorText = await response.text()
+          console.error('Failed to fetch badges:', {
+            status: response.status,
+            statusText: response.statusText,
+            error: errorText
+          })
+          throw new Error(`Failed to fetch badges: ${response.status} ${response.statusText}`)
+        }
+
+        const payload = await response.json()
+        const items: Badge[] = Array.isArray(payload?.data) ? payload.data : []
+        allBadges.push(...items)
+
+        const pagination = payload?.meta?.pagination
+        if (pagination && typeof pagination.pageCount === 'number' && pagination.pageCount > 0) {
+          pageCount = pagination.pageCount
+          total = typeof pagination.total === 'number' ? pagination.total : allBadges.length
+        }
+        else {
+          total = allBadges.length
+          break
+        }
+        page += 1
       }
 
-      const data = await response.json()
-      return data
+      return {
+        data: allBadges,
+        meta: {
+          pagination: {
+            page: 1,
+            pageSize: allBadges.length,
+            pageCount: 1,
+            total,
+          },
+        },
+      }
     }
     catch (error) {
       console.error('Error in getAvailableBadges:', error)

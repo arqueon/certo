@@ -724,22 +724,53 @@ export class ApiClient {
   }
 
   /**
-   * Get available badges that can be issued
+   * Get available badges that can be issued (walks all pages)
    */
   async getAvailableBadges() {
     try {
-      const response = await this.get<StrapiResponse<any>>('/api/achievements', {
-        'populate': '*',
-        'filters[publishedAt][$notNull]': 'true'
-      })
+      const pageSize = 50
+      const allBadges: any[] = []
+      let page = 1
+      let pageCount = 1
+      let total = 0
 
-      if (!response.data) {
-        return { data: [], meta: { pagination: { page: 1, pageSize: 0, pageCount: 0, total: 0 } } }
+      while (page <= pageCount && page <= 100) {
+        const response = await this.get<StrapiResponse<any>>('/api/achievements', {
+          'populate': '*',
+          'filters[publishedAt][$notNull]': 'true',
+          'pagination[page]': String(page),
+          'pagination[pageSize]': String(pageSize),
+        })
+
+        const items = Array.isArray(response?.data)
+          ? response.data
+          : response?.data
+            ? [response.data]
+            : []
+        allBadges.push(...items)
+
+        const pagination = response?.meta?.pagination
+        if (pagination && typeof pagination.pageCount === 'number' && pagination.pageCount > 0) {
+          pageCount = pagination.pageCount
+          total = typeof pagination.total === 'number' ? pagination.total : allBadges.length
+        }
+        else {
+          total = allBadges.length
+          break
+        }
+        page += 1
       }
 
       return {
-        data: Array.isArray(response.data) ? response.data : [response.data],
-        meta: response.meta
+        data: allBadges,
+        meta: {
+          pagination: {
+            page: 1,
+            pageSize: allBadges.length,
+            pageCount: 1,
+            total,
+          },
+        },
       }
     }
     catch (error) {

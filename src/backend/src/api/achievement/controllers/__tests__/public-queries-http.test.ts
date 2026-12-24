@@ -1,8 +1,9 @@
 /**
- * Real-HTTP integration test against a live Strapi 5 instance verifying that
- * public read routes (/api/achievements, /api/evidences, /api/endorsements,
- * single-item routes, and /api/v1/* alias) enforce query allowlists and page
- * size caps without breaking consumers or authenticated/service reads.
+ * Real-HTTP integration test against a live Strapi 5 instance (SQLite by
+ * default, PostgreSQL when `TEST_DATABASE_CLIENT=postgres`) verifying that
+ * public read routes enforce query allowlists, pagination caps, NULL-safe
+ * legacy visibility (H1), deterministic multi-page helper routes (H2),
+ * benign parameter ignoring / findOne filters (H3), and PG-safe errors (H5).
  */
 
 import { fork, type ChildProcess } from 'node:child_process'
@@ -11,6 +12,7 @@ import path from 'node:path'
 interface HarnessReady {
   type: 'ready'
   baseUrl: string
+  dbClient: string
   tokens: {
     holder: string
     service: string
@@ -27,8 +29,10 @@ interface HarnessReady {
   sharedImageId: number
   achievement0: { id: number; documentId: string }
   publicEvidence0: { id: number; documentId: string }
+  nullCredEvidence: { id: number; documentId: string }
   privateEvidence: { id: number; documentId: string }
   endorsement0: { id: number; documentId: string }
+  nullCredNames: string[]
   secrets: string[]
 }
 
@@ -139,11 +143,12 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     }
   })
 
-  it('rejects disallowed fields, filters, and sort on relations across achievements, evidences, and endorsements', async () => {
+  it('rejects disallowed fields, filters (including JSON tags), and sort across achievements, evidences, and endorsements (H5)', async () => {
     const blocked = [
       '/api/achievements?fields[0]=metadata0023',
       '/api/achievements?populate[image][fields][0]=related',
       '/api/achievements?populate[image][fields][0]=folderPath',
+      '/api/achievements?filters[tags][$contains]=pq',
       '/api/achievements?filters[image][related][id][$gt]=0',
       '/api/achievements?filters[image][name][$eq]=insignia-compartida.png',
       '/api/achievements?sort=image.name:asc',
@@ -162,6 +167,7 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       '/api/endorsements?populate[endorser][populate][createdAchievements][populate]=*&pagination[pageSize]=100',
       `/api/endorsements/${env.endorsement0.documentId}?populate[endorser][populate][image][populate][related][populate]=*`,
       '/api/endorsements?filters[endorser][email][$contains]=emisor',
+      '/api/endorsements?filters[type][$contains]=Endorsement',
       '/api/endorsements?sort=endorser.email:asc',
       '/api/endorsements?sort[endorser][email]=asc',
       '/api/endorsements?pagination[limit]=-1',
@@ -176,6 +182,30 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       expect(sqls.some((s) => s.includes('files_related_mph') || s.includes('achievements') || s.includes('evidences') || s.includes('endorsements'))).toBe(false)
       assertNoPrivateData(res.text)
     }
+  })
+
+  it('ignores locale, publicationState, and unknown top-level params and applies filters on findOne (H3)', async () => {
+    for (const url of [
+      '/api/achievements?locale=es',
+      '/api/achievements?publicationState=live',
+      '/api/achievements?_=1734990000&unknownParam=abc',
+      '/api/evidences?locale=es&foo=bar',
+      '/api/endorsements?locale=es&publicationState=live&_=123',
+    ]) {
+      const res = await getJson(url)
+      expect({ url, status: res.status }).toEqual({ url, status: 200 })
+      assertNoPrivateData(res.text)
+    }
+
+    // Validated filters on findOne are honored (non-matching filter returns 404, not 200)
+    const achMismatch = await getJson(`/api/achievements/${env.achievement0.documentId}?filters[name][$eq]=zzz`)
+    expect(achMismatch.status).toBe(404)
+
+    const evMismatch = await getJson(`/api/evidences/${env.publicEvidence0.documentId}?filters[name][$eq]=zzz`)
+    expect(evMismatch.status).toBe(404)
+
+    const endMismatch = await getJson(`/api/endorsements/${env.endorsement0.documentId}?filters[name][$eq]=zzz`)
+    expect(endMismatch.status).toBe(404)
   })
 
   it('clamps pagination[pageSize] and pagination[limit] to 50 on all public collections', async () => {
@@ -203,7 +233,6 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     ]
 
     for (const [who, token] of identities) {
-      // Frontend getBadges / CLI / MCP
       const star = await getJson('/api/achievements?populate=*', token)
       expect({ who, status: star.status }).toEqual({ who, status: 200 })
       expect(star.body.data).toHaveLength(25)
@@ -213,7 +242,6 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       expect(star.body.data[0].creator).toEqual({ ...env.issuer, image: null })
       assertNoPrivateData(star.text)
 
-      // Frontend getBadge (findOne)
       const one = await getJson(`/api/achievements/${env.achievement0.documentId}?populate=*`, token)
       expect(one.status).toBe(200)
       expect(one.body.data.id).toBe(env.achievement0.id)
@@ -221,7 +249,6 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       expect(one.body.data.creator).toEqual({ ...env.issuer, image: null })
       assertNoPrivateData(one.text)
 
-      // Consola comprobarCreador & imagenDeAchievement
       const creador = await getJson(
         `/api/achievements?filters[id][$eq]=${env.achievement0.id}&fields[0]=id&populate[creator][fields][0]=id`,
         token,
@@ -236,7 +263,6 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       expect(img.status).toBe(200)
       expect(img.body.data[0].image?.id).toBe(env.sharedImageId)
 
-      // Frontend getAvailableBadges & searchBadges
       const avail = await getJson('/api/achievements?populate=*&filters[publishedAt][$notNull]=true', token)
       expect(avail.status).toBe(200)
       expect(avail.body.data.length).toBe(25)
@@ -245,13 +271,11 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
       expect(search.status).toBe(200)
       expect(search.body.data.length).toBeGreaterThan(0)
 
-      // SDK list pagination & get
       const sdkPage = await getJson('/api/achievements?pagination[page]=2&pagination[pageSize]=10', token)
       expect(sdkPage.status).toBe(200)
       expect(sdkPage.body.data).toHaveLength(10)
       expect(sdkPage.body.meta.pagination.page).toBe(2)
 
-      // Evidences & endorsements with populate=*
       const ev = await getJson('/api/evidences?populate=*', token)
       expect({ who, status: ev.status }).toEqual({ who, status: 200 })
       expect(ev.body.data).toHaveLength(25)
@@ -275,8 +299,14 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     }
   })
 
-  it('preserves evidence holder visibility filter and custom achievement routes', async () => {
-    // Private evidence hidden from anonymous, visible to holder owner
+  it('treats NULL privacy flags as public in /achievements/:id/credentials and /evidences (H1)', async () => {
+    // Evidence linked to a legacy credential with NULL publicLinkActive/publicRecipientName is public
+    const nullEv = await getJson(`/api/evidences/${env.nullCredEvidence.documentId}?populate=*`)
+    expect(nullEv.status).toBe(200)
+    expect(nullEv.body.data.name).toBe('Evidencia Credencial NULL PQ')
+    assertNoPrivateData(nullEv.text)
+
+    // Private evidence (`publicLinkActive: false`) stays hidden from anonymous, visible to owner
     const anonPrivate = await getJson(`/api/evidences/${env.privateEvidence.documentId}?populate=*`)
     expect(anonPrivate.status).toBe(404)
 
@@ -285,18 +315,69 @@ describe('Public read query allowlists and pagination caps over real Strapi HTTP
     expect(ownerPrivate.body.data.name).toBe('Evidencia Privada PQ')
     expect(ownerPrivate.body.data.image?.related).toBeUndefined()
 
-    // Custom achievement routes reject bad creatorId and hide private data
-    const badCreator = await getJson('/api/achievements/creator/not-a-number')
-    expect(badCreator.status).toBe(400)
+    // Non-numeric id on helper routes returns clean 400 with no database error details (H5)
+    for (const badUrl of [
+      '/api/achievements/creator/not-a-number',
+      `/api/achievements/${env.achievement0.documentId}/credentials`,
+    ]) {
+      const bad = await getJson(badUrl)
+      expect(bad.status).toBe(400)
+      expect(bad.text).not.toMatch(/22P02|pg_strtoint|sqlite|syntax error/i)
+    }
+  })
 
-    const byCreator = await getJson(`/api/achievements/creator/${env.issuer.id}?populate=*`)
-    expect(byCreator.status).toBe(200)
-    expect(byCreator.body.data.length).toBe(65)
-    assertNoPrivateData(byCreator.text)
+  it('paginates /achievements/creator/:id (205 achievements) and /achievements/:id/credentials (63 public credentials incl. NULL) with deterministic order (H1, H2)', async () => {
+    // 205 achievements across 5 pages (50+50+50+50+5), ordered by id:asc
+    const seenAchIds: number[] = []
+    let page = 1
+    let pageCount = 1
+    while (page <= pageCount) {
+      const res = await getJson(
+        `/api/achievements/creator/${env.issuer.id}?populate=*&pagination[page]=${page}&pagination[pageSize]=100`,
+      )
+      expect(res.status).toBe(200)
+      expect(res.body.meta.pagination.page).toBe(page)
+      expect(res.body.meta.pagination.pageSize).toBe(50)
+      expect(res.body.meta.pagination.pageCount).toBe(5)
+      expect(res.body.meta.pagination.total).toBe(205)
+      assertNoPrivateData(res.text)
+      seenAchIds.push(...res.body.data.map((a: any) => a.id))
+      pageCount = res.body.meta.pagination.pageCount
+      page += 1
+    }
+    expect(seenAchIds).toHaveLength(205)
+    expect(new Set(seenAchIds).size).toBe(205)
+    for (let i = 1; i < seenAchIds.length; i++) {
+      expect(seenAchIds[i]).toBeGreaterThan(seenAchIds[i - 1])
+    }
 
-    const withCreds = await getJson(`/api/achievements/${env.achievement0.id}/credentials`)
-    expect(withCreds.status).toBe(200)
-    expect(withCreds.body.data.credentials).toEqual([])
-    assertNoPrivateData(withCreds.text)
+    // 63 public credentials (including both NULL rows, excluding the `false` row) across 2 pages (50+13)
+    const seenCredIds: number[] = []
+    const seenCredNames: string[] = []
+    for (const p of [1, 2]) {
+      const res = await getJson(
+        `/api/achievements/${env.achievement0.id}/credentials?pagination[page]=${p}&pagination[pageSize]=100`,
+      )
+      expect(res.status).toBe(200)
+      expect(res.body.meta.pagination.page).toBe(p)
+      expect(res.body.meta.pagination.pageSize).toBe(50)
+      expect(res.body.meta.pagination.pageCount).toBe(2)
+      expect(res.body.meta.pagination.total).toBe(63)
+      assertNoPrivateData(res.text)
+      for (const c of res.body.data.credentials) {
+        seenCredIds.push(c.id)
+        seenCredNames.push(c.name)
+      }
+    }
+    expect(seenCredIds).toHaveLength(63)
+    expect(new Set(seenCredIds).size).toBe(63)
+    for (let i = 1; i < seenCredIds.length; i++) {
+      expect(seenCredIds[i]).toBeGreaterThan(seenCredIds[i - 1])
+    }
+    // Both legacy NULL credentials are present; the private `false` credential is excluded
+    for (const nullName of env.nullCredNames) {
+      expect(seenCredNames).toContain(nullName)
+    }
+    expect(seenCredNames).not.toContain('Credencial Privada PQ')
   })
 })

@@ -1,8 +1,10 @@
 // Real Strapi 5 HTTP test server for public-queries-http.test.ts.
-// Seeds 65 achievements sharing a single badge image, plus evidences (public
-// and private-credential-linked) and endorsements, to verify allowlists,
-// pagination caps, zero amplification, zero leaks, and consumer compatibility
-// across anonymous, holder JWT, service JWT, and full-access API token callers.
+// Supports SQLite (default) and PostgreSQL via `TEST_DATABASE_CLIENT=postgres`
+// (plus standard DATABASE_HOST/PORT/NAME/USERNAME/PASSWORD env vars).
+// Seeds 205 achievements sharing one badge image, 63 public credentials (two
+// with NULL `public_link_active`/`public_recipient_name` to cover legacy rows)
+// plus 1 private credential, evidences (public, NULL-credential-linked, and
+// private), and 55 endorsements.
 'use strict'
 
 const fs = require('node:fs')
@@ -12,12 +14,22 @@ const { randomBytes } = require('node:crypto')
 
 const backendDir = path.resolve(__dirname, '../../../../..')
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'certo-public-queries-http-'))
+const dbClient = process.env.TEST_DATABASE_CLIENT || 'sqlite'
 
 Object.assign(process.env, {
   NODE_ENV: 'production',
   ENV_PATH: path.join(tmpDir, 'absent'),
-  DATABASE_CLIENT: 'sqlite',
-  DATABASE_FILENAME: path.relative(backendDir, path.join(tmpDir, 'test.db')),
+  DATABASE_CLIENT: dbClient,
+  ...(dbClient === 'sqlite'
+    ? { DATABASE_FILENAME: path.relative(backendDir, path.join(tmpDir, 'test.db')) }
+    : {
+        DATABASE_HOST: process.env.DATABASE_HOST || '127.0.0.1',
+        DATABASE_PORT: process.env.DATABASE_PORT || '5432',
+        DATABASE_NAME: process.env.DATABASE_NAME || 'certo_test',
+        DATABASE_USERNAME: process.env.DATABASE_USERNAME || 'certo',
+        DATABASE_PASSWORD: process.env.DATABASE_PASSWORD || '',
+        DATABASE_SSL: process.env.DATABASE_SSL || 'false',
+      }),
   HOST: '127.0.0.1',
   PORT: '0',
   PUBLIC_URL: 'http://127.0.0.1:0',
@@ -169,9 +181,9 @@ async function main() {
     },
   })
 
-  // 65 achievements sharing the same image (> PUBLIC_MAX_PAGE_SIZE=50)
+  // 205 achievements sharing one image (verifies H2 multi-page creator listing)
   const achievements = []
-  for (let i = 1; i <= 65; i++) {
+  for (let i = 1; i <= 205; i++) {
     const ach = await app.entityService.create('api::achievement.achievement', {
       data: {
         name: `Logro PQ ${String(i).padStart(3, '0')}`,
@@ -190,6 +202,31 @@ async function main() {
     })
     achievements.push(ach)
   }
+
+  // 63 public credentials on achievement0 (2 with NULL legacy privacy columns
+  // for H1, 61 with explicit true for H2 pagination) + 1 private (`false`).
+  const publicCredentials = []
+  for (let i = 1; i <= 63; i++) {
+    const cred = await app.entityService.create('api::credential.credential', {
+      data: {
+        credentialId: `urn:uuid:22222222-2222-4222-8222-${String(i).padStart(12, '0')}`,
+        name: `Credencial Publica PQ ${String(i).padStart(2, '0')}`,
+        description: `Publica ${i}`,
+        issuanceDate: new Date(),
+        achievement: achievements[0].id,
+        issuer: issuer.id,
+        recipient: recipient.id,
+        revoked: false,
+        publicLinkActive: true,
+        publicRecipientName: true,
+        publishedAt: new Date(),
+      },
+    })
+    publicCredentials.push(cred)
+  }
+  await app.db.connection('credentials')
+    .whereIn('id', [publicCredentials[0].id, publicCredentials[1].id])
+    .update({ public_link_active: null, public_recipient_name: null })
 
   // Private credential + evidence (must remain hidden from anonymous callers)
   const privateCred = await app.entityService.create('api::credential.credential', {
@@ -213,6 +250,18 @@ async function main() {
       description: 'Solo visible al titular',
       evidenceId: 'evidencia-privada-pq',
       credential: privateCred.id,
+      image: sharedImage.id,
+      publishedAt: new Date(),
+    },
+  })
+
+  // Evidence linked to a legacy credential whose privacy flags are NULL (H1)
+  const nullCredEvidence = await app.entityService.create('api::evidence.evidence', {
+    data: {
+      name: 'Evidencia Credencial NULL PQ',
+      description: 'Visible por credencial con columnas NULL',
+      evidenceId: 'evidencia-cred-null-pq',
+      credential: publicCredentials[0].id,
       image: sharedImage.id,
       publishedAt: new Date(),
     },
@@ -287,6 +336,7 @@ async function main() {
   sendIpc({
     type: 'ready',
     baseUrl,
+    dbClient,
     tokens: {
       holder: holderJwt,
       service: serviceJwt,
@@ -303,8 +353,10 @@ async function main() {
     sharedImageId: sharedImage.id,
     achievement0: { id: achievements[0].id, documentId: achievements[0].documentId },
     publicEvidence0: { id: publicEvidences[0].id, documentId: publicEvidences[0].documentId },
+    nullCredEvidence: { id: nullCredEvidence.id, documentId: nullCredEvidence.documentId },
     privateEvidence: { id: privateEvidence.id, documentId: privateEvidence.documentId },
     endorsement0: { id: endorsements[0].id, documentId: endorsements[0].documentId },
+    nullCredNames: [publicCredentials[0].name, publicCredentials[1].name],
     secrets: [
       'emisor-privado-pq@example.test',
       'titular-privado@example.test',

@@ -30,6 +30,10 @@ function attachPublicEndorser(sanitized: any, raw: any) {
 }
 
 export default factories.createCoreController('api::endorsement.endorsement', ({ strapi }) => ({
+  // `preparePublicQuery` validates every field/filter/sort/populate/pagination
+  // against the endorsement allowlist. Skipping core `validateQuery` here lets
+  // authenticated holders (who lack `api::profile.profile.find` in holder mode)
+  // still receive the public `endorser` projection consistently with `achievement`.
   async find(ctx) {
     const prepared = preparePublicQuery(ctx.query, endorsementPublicQueryPolicy(strapi))
     if (!prepared.ok) return ctx.badRequest(prepared.error)
