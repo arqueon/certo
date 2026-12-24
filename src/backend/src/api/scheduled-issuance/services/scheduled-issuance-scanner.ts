@@ -1,3 +1,5 @@
+import { bestEffort, failureReason, issuanceFailure } from '../../../utils/issuance-outcome';
+
 /**
  * Scheduled Issuance Scanner
  *
@@ -23,6 +25,9 @@ export default () => ({
    * Process a single scheduled issuance: issue the credential and update status.
    */
   async processOne(item: any): Promise<boolean> {
+    let attempted = false;
+    const update = (data: Record<string, unknown>) =>
+      strapi.entityService.update('api::scheduled-issuance.scheduled-issuance' as any, item.id, { data: data as any });
     try {
       const achievement = await strapi.entityService.findOne('api::achievement.achievement', item.achievementId, {
         populate: ['creator'],
@@ -50,7 +55,12 @@ export default () => ({
         name: item.recipientName || item.recipientEmail.split('@')[0],
       });
 
-      const credential = await credentialService.issue(
+      // Take the item out of the queue first. If the process stops or the
+      // result cannot be saved, the next scan must not issue it again.
+      await update({ status: 'failed', failureReason: 'The issuance started but its result was not saved. Check whether the credential exists before scheduling it again.' });
+
+      attempted = true;
+      const { credential } = await credentialService.issue(
         achievement,
         recipient,
         [],
@@ -58,29 +68,24 @@ export default () => ({
         item.scheduledById ?? undefined,
       );
 
-      await strapi.entityService.update('api::scheduled-issuance.scheduled-issuance' as any, item.id, {
-        data: {
-          status: 'issued',
-          issuedCredentialId: credential?.credentialId ?? null,
-        } as any,
-      });
+      // The credential is complete: nothing below makes this a failed issuance.
+      await bestEffort(strapi, `saving scheduled item #${item.id} as issued (${credential.credentialId})`, () =>
+        update({ status: 'issued', issuedCredentialId: credential.credentialId, failureReason: null }));
 
-      const auditLog = strapi.service('api::audit-log-entry.audit-log');
-      await auditLog.record({
-        action: 'scheduled_issuance.issued',
-        entityType: 'scheduled-issuance',
-        entityId: String(item.id),
-        actorType: 'system',
-        metadata: { credentialId: credential?.credentialId, recipientEmail: item.recipientEmail },
-      });
+      await bestEffort(strapi, `scheduled_issuance.issued audit entry for item #${item.id}`, () =>
+        strapi.service('api::audit-log-entry.audit-log').record({
+          action: 'scheduled_issuance.issued',
+          entityType: 'scheduled-issuance',
+          entityId: String(item.id),
+          metadata: { credentialId: credential.credentialId, recipientEmail: item.recipientEmail },
+        }));
 
-      strapi.log.info(`[scheduled-issuance] Issued credential ${credential?.credentialId} to ${item.recipientEmail} (scheduled item #${item.id})`);
+      strapi.log.info(`[scheduled-issuance] Issued credential ${credential.credentialId} to ${item.recipientEmail} (scheduled item #${item.id})`);
       return true;
     } catch (err: any) {
-      strapi.log.error(`[scheduled-issuance] Failed to process item #${item.id}: ${err.message}`);
-      await strapi.entityService.update('api::scheduled-issuance.scheduled-issuance' as any, item.id, {
-        data: { status: 'failed', failureReason: err.message } as any,
-      });
+      strapi.log.error(`[scheduled-issuance] Failed to process item #${item.id}: ${failureReason(err)}`);
+      await bestEffort(strapi, `saving scheduled item #${item.id} as failed`, () =>
+        update({ status: 'failed', failureReason: issuanceFailure(err, attempted).message }));
       return false;
     }
   },

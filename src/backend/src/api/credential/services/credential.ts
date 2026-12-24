@@ -3,12 +3,34 @@ import { normalizeAchievementMetadata, normalizeSubjectMetadata, issuerProfile }
  * Credential service
  */
 
+import { errors } from '@strapi/utils'
 import { getNotificationProvider } from './notification-providers'
 import { channelAlerts } from './channel-alerts/index'
 import { credentialsIssuedTotal } from '../../../monitoring/metrics'
 import { normalizeResults } from '../../../utils/ob3-results'
 import { signCredential } from '../../../utils/data-integrity'
 import { assertIssuerProfile } from '../../../utils/issuer-did'
+import { IssuanceError, bestEffort, rejectInvalid } from '../../../utils/issuance-outcome'
+
+function assertDate(field: string, value: any) {
+  if (value && Number.isNaN(new Date(value).getTime())) throw new Error(`${field} must be a valid date`)
+}
+
+/** Only what the issuance loop reads; url and genre are ignored there unless they are strings. */
+function assertEvidence(evidence: any) {
+  if (!(evidence?.length > 0) || typeof evidence === 'string') return
+  if (!Array.isArray(evidence)) throw new Error('evidence must be an array')
+  evidence.forEach((item, index) => {
+    if (!item) throw new Error(`evidence[${index}] must be an object`)
+    for (const field of ['name', 'description']) {
+      if (item[field] && typeof item[field] !== 'string') throw new Error(`evidence[${index}].${field} must be a string`)
+    }
+    // Short text columns hold 255 characters.
+    for (const field of ['name', 'url', 'genre']) {
+      if (item[field]?.length > 255) throw new Error(`evidence[${index}].${field} must have at most 255 characters`)
+    }
+  })
+}
 
 export default ({ strapi }) => ({
   /**
@@ -20,28 +42,40 @@ export default ({ strapi }) => ({
    * @param {number} [actorId] - The users-permissions user id of the caller, for the audit log
    * @param {string} [awardedDate] - When the learning was achieved, if not now
    * @param {Object} [results] - Optional { resultDescription, result } per OB 3.0 (see utils/ob3-results)
+   * @throws {IssuanceError} Always this type: it says whether the credential was created (see utils/issuance-outcome)
    */
   async issue(achievement, recipient, evidence = [], expirationDate = undefined, actorId = undefined, awardedDate = undefined, results = undefined, metadata = undefined) {
+    // false until the row is being written, undefined while the write is in
+    // flight, true once it exists. Whatever fails, the caller gets this value.
+    let credentialCreated: boolean | undefined = false
     try {
       // Validated before anything is created: a result a verifier cannot
       // resolve must fail the issue, not produce a half-meaningful credential.
-      assertIssuerProfile(achievement.creator?.id)
-      const achievementMetadata0023 = normalizeAchievementMetadata(metadata?.achievement !== undefined ? metadata.achievement : achievement.metadata0023 ?? undefined)
-      let subjectMetadata0023 = normalizeSubjectMetadata(metadata?.subject)
-      if (recipient.name !== undefined) normalizeSubjectMetadata({ name: recipient.name })
-      issuerProfile(strapi, 'urn:validation:issuer')
-      const normalizedResults = normalizeResults(results?.resultDescription, results?.result)
+      const { achievementMetadata0023, normalizedResults, ...validated } = await rejectInvalid(() => {
+        assertIssuerProfile(achievement.creator?.id)
+        const achievementMetadata0023 = normalizeAchievementMetadata(metadata?.achievement !== undefined ? metadata.achievement : achievement.metadata0023 ?? undefined)
+        const subjectMetadata0023 = normalizeSubjectMetadata(metadata?.subject)
+        if (recipient.name !== undefined) normalizeSubjectMetadata({ name: recipient.name })
+        issuerProfile(strapi, 'urn:validation:issuer')
+        assertDate('expirationDate', expirationDate)
+        assertDate('awardedDate', awardedDate)
+        // Evidence is stored after the credential, so an item that cannot be
+        // stored would leave a live credential without a signature.
+        assertEvidence(evidence)
+        return { achievementMetadata0023, subjectMetadata0023, normalizedResults: normalizeResults(results?.resultDescription, results?.result) }
+      })
+      let subjectMetadata0023 = validated.subjectMetadata0023
 
       const recipientEntity = await this.findOrCreateRecipientProfile(recipient)
       if (typeof recipientEntity.email !== 'string' || !recipientEntity.email.trim()) {
-        throw new Error('Recipient email is required for issuance')
+        throw new errors.ValidationError('Recipient email is required for issuance')
       }
 
       // Snapshot the incoming name (or stored recipient for older callers).
       // It must not change later when the recipient edits their profile.
-      subjectMetadata0023 = normalizeSubjectMetadata({ ...subjectMetadata0023,
+      subjectMetadata0023 = await rejectInvalid(() => normalizeSubjectMetadata({ ...subjectMetadata0023,
         ...((subjectMetadata0023?.name || recipient.name || recipientEntity.name)
-          ? { name: subjectMetadata0023?.name || recipient.name || recipientEntity.name } : {}) })
+          ? { name: subjectMetadata0023?.name || recipient.name || recipientEntity.name } : {}) }))
 
       // Find or create user associated with the profile
       const recipientUser = await this.findOrCreateUser(recipientEntity)
@@ -87,7 +121,10 @@ export default ({ strapi }) => ({
       const statusList = await revocationListService.getOrCreateActiveListForIssuer(credentialPayload.issuer)
       const { index: statusListIndex, statusListId } = await revocationListService.assignNextIndex(statusList.id)
 
-      // Create the credential
+      // Create the credential. If this throws, the row may still have been
+      // committed (a connection cut during COMMIT); only a validation error
+      // proves that nothing was written.
+      credentialCreated = undefined
       const credential = await strapi.entityService.create('api::credential.credential', {
         data: {
           credentialId,
@@ -109,7 +146,11 @@ export default ({ strapi }) => ({
           ...(normalizedResults ?? {}),
           ...(expirationDate ? { expirationDate: new Date(expirationDate) } : {})
         }
+      }).catch(error => {
+        if (error instanceof errors.ValidationError) credentialCreated = false
+        throw error
       })
+      credentialCreated = true
 
       // Explicitly connect the credential to the recipient's profile.
       // This ensures the bidirectional relationship is updated.
@@ -197,27 +238,27 @@ export default ({ strapi }) => ({
         emailError = e.message
       }
 
-      // Notify any registered webhook subscriptions. Best-effort: dispatch()
-      // never throws (each delivery is individually caught/logged), so this
-      // can't fail the issuance itself.
-      const webhookDispatcher = strapi.service('api::webhook-subscription.dispatch')
-      await webhookDispatcher.dispatch('credential.issued', {
-        credentialId: credential.credentialId,
-        achievementId: achievement.id,
-        issuerId: credentialPayload.issuer,
-        recipientId: recipientEntity.id,
-      })
+      // The credential is complete: nothing below may fail the issuance.
+      // Notify any registered webhook subscriptions.
+      await bestEffort(strapi, `credential.issued webhook for credential ${credential.id}`, () =>
+        strapi.service('api::webhook-subscription.dispatch').dispatch('credential.issued', {
+          credentialId: credential.credentialId,
+          achievementId: achievement.id,
+          issuerId: credentialPayload.issuer,
+          recipientId: recipientEntity.id,
+        }))
 
       // Record who issued this - see known-issues-and-dev-notes.md item 5
-      // (this controller path disables the normal permission check).
-      const auditLog = strapi.service('api::audit-log-entry.audit-log')
-      await auditLog.record({
-        action: 'credential.issue',
-        entityType: 'credential',
-        entityId: credential.id,
-        actorId,
-        metadata: { achievementId: achievement.id, recipientId: recipientEntity.id },
-      })
+      // (this controller path disables the normal permission check). If the
+      // entry cannot be written, the log line keeps who issued what.
+      await bestEffort(strapi, `credential.issue audit entry for credential ${credential.id} by user ${actorId ?? 'system'}`, () =>
+        strapi.service('api::audit-log-entry.audit-log').record({
+          action: 'credential.issue',
+          entityType: 'credential',
+          entityId: credential.id,
+          actorId,
+          metadata: { achievementId: achievement.id, recipientId: recipientEntity.id },
+        }))
       credentialsIssuedTotal.inc()
 
       // Fan out admin channel alerts (Slack/Teams/Discord) — best-effort, never throws
@@ -238,7 +279,7 @@ export default ({ strapi }) => ({
       }
     } catch (error) {
       console.error('Error issuing credential:', error)
-      throw error
+      throw new IssuanceError(credentialCreated, error)
     }
   },
 
@@ -282,7 +323,7 @@ export default ({ strapi }) => ({
     }
 
     if (!recipientEntity) {
-      throw new Error('Unable to find or create recipient profile')
+      throw new errors.ValidationError('Unable to find or create recipient profile')
     }
 
     return recipientEntity

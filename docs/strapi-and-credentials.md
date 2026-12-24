@@ -61,6 +61,35 @@ see [frontend.md](./frontend.md)) → Strapi's `credential` controller → the
    caller — email failures are caught and reported back as `notification.error`
    rather than failing the whole request.
 
+### When issuing fails
+
+A caller that reads an error as "nothing was issued" retries and the person
+ends up with two live credentials. `POST /api/credentials/issue` therefore
+says what is left (`utils/issuance-outcome.ts`):
+
+| What happened | Status | `error.details` |
+|---|---|---|
+| It failed before creating the credential | `400` | `{"credentialCreated": false}` |
+| The credential exists but was not finished, e.g. it could not be signed | `500` | `{"credentialCreated": true}` |
+| The write failed and it may have been committed | `500` | no `credentialCreated` |
+
+- **Retry only when `credentialCreated` is `false`.** Any other answer (another
+  `4xx`, a `5xx`, a timeout) has to be checked first. `401`, `403` and `404`
+  are decided before anything is created and carry no field.
+- Error messages never include the internal reason, which is in the server
+  log. Only a rejected request explains what was wrong with it.
+- The webhooks, the email, the channel alerts and the audit entry come after
+  the credential is complete. Their failure is logged and the answer is still
+  `200`. If the audit entry cannot be written, the log line keeps the
+  credential and the user id.
+- An unfinished credential is not deleted automatically.
+- `POST /api/credentials/:id/renew` follows the same table.
+  `POST /api/credentials/batch-issue` answers `200` and puts
+  `credentialCreated` in each failed entry of `results`, with the same meaning.
+- A scheduled issuance leaves the queue before it is issued, so the next scan
+  never issues it again. If the outcome is uncertain, the item stays `failed`
+  and its `failureReason` says to check whether the credential exists.
+
 ## The email provider now reads from env
 
 `config/plugins.ts`'s `email` config used to hardcode Ethereal (a disposable
@@ -119,6 +148,11 @@ issuance time (`credential.ts`'s `issue()`, via
 `api::revocation-list.revocation-list`'s `getOrCreateActiveListForIssuer`/
 `assignNextIndex`), and the serialized OBv3 credential now includes a
 `credentialStatus` (StatusList2021Entry) object pointing at it.
+
+If the row is marked as revoked but the status list cannot be updated, the
+answer is `500` with `error.details.credentialRevoked: true`; revoking again is
+safe and completes it. A failing event or audit entry is logged and does not
+change the answer.
 
 ## Webhooks
 

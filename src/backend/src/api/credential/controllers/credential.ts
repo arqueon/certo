@@ -8,6 +8,7 @@ import { matchesRecipient } from '../../../utils/recipient-identity'
 import { isCredentialOwner, isPublicCredential, publicVerification } from '../services/holder-access'
 import { credentialsRevokedTotal } from '../../../monitoring/metrics'
 import { channelAlerts } from '../services/channel-alerts/index'
+import { bestEffort, failureReason, issuanceFailure } from '../../../utils/issuance-outcome'
 
 // Define types to help with type assertions
 interface Achievement {
@@ -53,6 +54,14 @@ async function callerOwnsIssuer(ctx, issuerProfileId): Promise<boolean> {
   return strapi.service('api::profile.multi-tenancy').userOwnsProfile(ctx.state.user.id, issuerProfileId)
 }
 
+/** Nothing was created: a rejected request says so (see utils/issuance-outcome). */
+const NOT_CREATED = { credentialCreated: false }
+
+function answerIssuanceFailure(ctx, error, attempted: boolean) {
+  const { status, message, details } = issuanceFailure(error, attempted)
+  return status === 400 ? ctx.badRequest(message, details) : ctx.internalServerError(message, details)
+}
+
 /** An issuer sent in a create/update body must be a profile the caller may use. */
 async function bodyIssuerAllowed(ctx, data: Record<string, any>): Promise<boolean> {
   if (!('issuer' in data) || data.issuer === null || data.issuer === undefined) return true
@@ -71,6 +80,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
    * Custom method to issue a new Open Badge credential
    */
   async issue(ctx) {
+    let attempted = false
     try {
       strapi.log.debug('[credential.issue] Request received:', ctx.request.body)
       
@@ -78,13 +88,13 @@ export default factories.createCoreController('api::credential.credential', ({ s
       // routes). No in-controller auth bypass.
       const { data } = ctx.request.body
       if (!data) {
-        return ctx.badRequest('Missing required data')
+        return ctx.badRequest('Missing required data', NOT_CREATED)
       }
 
       const { achievementId, recipientId, evidence = [] } = data
       
       if (!achievementId) {
-        return ctx.badRequest('Achievement ID is required')
+        return ctx.badRequest('Achievement ID is required', NOT_CREATED)
       }
 
       // Find the achievement and ensure it's published
@@ -133,6 +143,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
       })
 
       // Create the credential
+      attempted = true
       const credential = await strapi.service('api::credential.credential').issue(
         achievement,
         recipient,
@@ -148,8 +159,8 @@ export default factories.createCoreController('api::credential.credential', ({ s
     } catch (error) {
       // strapi.log.error only prints its first argument - see the note in
       // bootstrap/seed-data.ts for why the error is interpolated in-message.
-      strapi.log.error(`[credential.issue] Error: ${error.message}`)
-      return ctx.badRequest(error.message || 'Failed to issue credential')
+      strapi.log.error(`[credential.issue] Error: ${failureReason(error)}`)
+      return answerIssuanceFailure(ctx, error, attempted)
     }
   },
 
@@ -203,6 +214,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
    * Revoke a credential
    */
   async revoke(ctx) {
+    let credentialRevoked = false
     try {
       const { id } = ctx.params
       const { reason } = ctx.request.body
@@ -229,6 +241,8 @@ export default factories.createCoreController('api::credential.credential', ({ s
         },
       })
 
+      credentialRevoked = true
+
       // Also flip the bit in the issuer's status list, if this credential
       // has one (older credentials issued before status lists existed
       // won't - revoked: true above is still authoritative for those).
@@ -237,20 +251,20 @@ export default factories.createCoreController('api::credential.credential', ({ s
         await revocationListService.revokeCredentialInStatusList(existing.statusList.id, existing.statusListIndex)
       }
 
-      const webhookDispatcher = strapi.service('api::webhook-subscription.dispatch')
-      await webhookDispatcher.publishEvent('credential.revoked', {
-        credentialId: updatedCredential.credentialId,
-        reason: reason || 'No reason provided',
-      })
-
-      const auditLog = strapi.service('api::audit-log-entry.audit-log')
-      await auditLog.record({
-        action: 'credential.revoke',
-        entityType: 'credential',
-        entityId: id,
-        actorId: ctx.state.user?.id,
-        metadata: { reason: reason || 'No reason provided' },
-      })
+      // Revoked everywhere: nothing below may turn this into an error.
+      await bestEffort(strapi, `credential.revoked event for credential ${id}`, () =>
+        strapi.service('api::webhook-subscription.dispatch').publishEvent('credential.revoked', {
+          credentialId: updatedCredential.credentialId,
+          reason: reason || 'No reason provided',
+        }))
+      await bestEffort(strapi, `credential.revoke audit entry for credential ${id} by user ${ctx.state.user?.id}`, () =>
+        strapi.service('api::audit-log-entry.audit-log').record({
+          action: 'credential.revoke',
+          entityType: 'credential',
+          entityId: id,
+          actorId: ctx.state.user?.id,
+          metadata: { reason: reason || 'No reason provided' },
+        }))
       credentialsRevokedTotal.inc()
 
       // Fan out admin channel alerts — best-effort
@@ -264,6 +278,11 @@ export default factories.createCoreController('api::credential.credential', ({ s
       return { success: true, credential: updatedCredential }
     } catch (error) {
       console.error('Error revoking credential:', error)
+      // Marked as revoked, but the published status list still says it is
+      // valid. Revoking again is safe and completes it.
+      if (credentialRevoked) {
+        return ctx.internalServerError('The credential was revoked but its status list was not updated. Try again.', { credentialRevoked })
+      }
       return ctx.badRequest(error.message || 'Failed to revoke credential')
     }
   },
@@ -274,19 +293,20 @@ export default factories.createCoreController('api::credential.credential', ({ s
    * Only the issuer profile owner can renew.
    */
   async renew(ctx) {
+    let attempted = false
     try {
       const { id } = ctx.params
       const { newExpirationDate } = ctx.request.body
 
       if (!id) {
-        return ctx.badRequest('Credential ID is required')
+        return ctx.badRequest('Credential ID is required', NOT_CREATED)
       }
       if (!newExpirationDate) {
-        return ctx.badRequest('newExpirationDate is required')
+        return ctx.badRequest('newExpirationDate is required', NOT_CREATED)
       }
       const parsedDate = new Date(newExpirationDate)
       if (isNaN(parsedDate.getTime()) || parsedDate <= new Date()) {
-        return ctx.badRequest('newExpirationDate must be a valid future date')
+        return ctx.badRequest('newExpirationDate must be a valid future date', NOT_CREATED)
       }
 
       const existing: any = await strapi.entityService.findOne('api::credential.credential', id, {
@@ -315,6 +335,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
       }
 
       const credentialService = strapi.service('api::credential.credential')
+      attempted = true
       const newCredential = await credentialService.issue(
         existing.achievement,
         existing.recipient,
@@ -323,26 +344,26 @@ export default factories.createCoreController('api::credential.credential', ({ s
         ctx.state.user?.id
       )
 
-      const webhookDispatcher = strapi.service('api::webhook-subscription.dispatch')
-      await webhookDispatcher.publishEvent('credential.renewed', {
-        originalCredentialId: existing.credentialId,
-        credentialId: newCredential?.credentialId,
-        expirationDate: parsedDate.toISOString(),
-      })
-
-      const auditLog = strapi.service('api::audit-log-entry.audit-log')
-      await auditLog.record({
-        action: 'credential.renew',
-        entityType: 'credential',
-        entityId: String(id),
-        actorId: ctx.state.user?.id,
-        metadata: { newCredentialId: newCredential?.credentialId, newExpirationDate },
-      })
+      const newCredentialId = newCredential?.credential?.credentialId
+      await bestEffort(strapi, `credential.renewed event for ${newCredentialId}`, () =>
+        strapi.service('api::webhook-subscription.dispatch').publishEvent('credential.renewed', {
+          originalCredentialId: existing.credentialId,
+          credentialId: newCredentialId,
+          expirationDate: parsedDate.toISOString(),
+        }))
+      await bestEffort(strapi, `credential.renew audit entry for ${newCredentialId} by user ${ctx.state.user?.id}`, () =>
+        strapi.service('api::audit-log-entry.audit-log').record({
+          action: 'credential.renew',
+          entityType: 'credential',
+          entityId: String(id),
+          actorId: ctx.state.user?.id,
+          metadata: { newCredentialId, newExpirationDate },
+        }))
 
       return { success: true, credential: newCredential }
     } catch (error: any) {
-      strapi.log.error('[credential.renew] Error:', { error: error.message })
-      return ctx.badRequest(error.message || 'Failed to renew credential')
+      strapi.log.error(`[credential.renew] Error: ${failureReason(error)}`)
+      return answerIssuanceFailure(ctx, error, attempted)
     }
   },
 
@@ -587,16 +608,17 @@ export default factories.createCoreController('api::credential.credential', ({ s
    * Batch issue credentials to multiple recipients
    */
   async batchIssue(ctx) {
+    let attempted = false
     try {
       const { data } = ctx.request.body
       if (!data || !Array.isArray(data.recipients) || data.recipients.length === 0) {
-        return ctx.badRequest('Missing or invalid recipients array')
+        return ctx.badRequest('Missing or invalid recipients array', NOT_CREATED)
       }
 
       const { achievementId, recipients, evidence = [] } = data
 
       if (!achievementId) {
-        return ctx.badRequest('Achievement ID is required')
+        return ctx.badRequest('Achievement ID is required', NOT_CREATED)
       }
 
       // Find the achievement
@@ -609,12 +631,13 @@ export default factories.createCoreController('api::credential.credential', ({ s
         return ctx.notFound('Achievement not found')
       }
       if (!achievement.creator) {
-        return ctx.badRequest('Achievement creator not found')
+        return ctx.badRequest('Achievement creator not found', NOT_CREATED)
       }
       if (!(await callerOwnsIssuer(ctx, achievement.creator.id))) {
         return ctx.forbidden('Only the owner of the issuer profile can issue this achievement')
       }
 
+      attempted = true
       const issuePromises = recipients.map(async (recipientData) => {
         try {
           const recipient = { ...recipientData }
@@ -638,31 +661,34 @@ export default factories.createCoreController('api::credential.credential', ({ s
           )
           return { success: true, recipient: recipientData.email, data: credential }
         } catch (error) {
-          strapi.log.error(`[credential.batchIssue] Error issuing to ${recipientData.email}: ${error.message}`)
-          return { success: false, recipient: recipientData.email, error: error.message }
+          strapi.log.error(`[credential.batchIssue] Error issuing to ${recipientData?.email}: ${failureReason(error)}`)
+          // Same contract as issue(), per recipient. Without an IssuanceError
+          // the service was never reached (e.g. a null recipient).
+          const { message, details } = issuanceFailure(error, false)
+          return { success: false, recipient: recipientData?.email, error: message, ...details }
         }
       })
 
       const results = await Promise.all(issuePromises)
 
-      const auditLog = strapi.service('api::audit-log-entry.audit-log')
-      await auditLog.record({
-        action: 'credential.batch-issue',
-        entityType: 'credential',
-        entityId: String(achievementId),
-        actorId: ctx.state.user?.id,
-        metadata: {
-          achievementId,
-          recipientCount: recipients.length,
-          succeeded: results.filter(r => r.success).length,
-          failed: results.filter(r => !r.success).length,
-        },
-      })
+      await bestEffort(strapi, `credential.batch-issue audit entry for achievement ${achievementId} by user ${ctx.state.user?.id}`, () =>
+        strapi.service('api::audit-log-entry.audit-log').record({
+          action: 'credential.batch-issue',
+          entityType: 'credential',
+          entityId: String(achievementId),
+          actorId: ctx.state.user?.id,
+          metadata: {
+            achievementId,
+            recipientCount: recipients.length,
+            succeeded: results.filter(r => r.success).length,
+            failed: results.filter(r => !r.success).length,
+          },
+        }))
 
       return { results }
     } catch (error) {
-      strapi.log.error(`[credential.batchIssue] General error: ${error.message}`)
-      return ctx.badRequest(error.message || 'Failed to batch issue credentials')
+      strapi.log.error(`[credential.batchIssue] General error: ${failureReason(error)}`)
+      return answerIssuanceFailure(ctx, error, attempted)
     }
   }
 }))
