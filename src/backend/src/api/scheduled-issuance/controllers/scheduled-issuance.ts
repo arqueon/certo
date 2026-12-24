@@ -2,6 +2,7 @@
  * scheduled-issuance controller
  */
 import { factories } from '@strapi/strapi';
+import { takePending } from '../services/scheduled-issuance-scanner';
 
 export default factories.createCoreController('api::scheduled-issuance.scheduled-issuance' as any, ({ strapi }) => ({
 
@@ -43,7 +44,7 @@ export default factories.createCoreController('api::scheduled-issuance.scheduled
       } as any,
     });
 
-    strapi.log.info(`[scheduled-issuance] Scheduled #${item.id} for ${recipientEmail} on ${parsed.toISOString()}`);
+    strapi.log.info(`[scheduled-issuance] Scheduled #${item.id} on ${parsed.toISOString()}`);
     return { data: item };
   },
 
@@ -92,9 +93,10 @@ export default factories.createCoreController('api::scheduled-issuance.scheduled
       if (!isIssuer) return ctx.forbidden('You can only cancel your own scheduled issuances');
     }
 
-    await strapi.entityService.update('api::scheduled-issuance.scheduled-issuance' as any, id, {
-      data: { status: 'cancelled', cancelReason: cancelReason ?? null } as any,
-    });
+    // A scan may have started issuing it since it was read.
+    if (!(await takePending(id, { status: 'cancelled', cancelReason: cancelReason ?? null }))) {
+      return ctx.badRequest('Cannot cancel — it is no longer pending');
+    }
 
     return { data: { status: 'cancelled' } };
   },

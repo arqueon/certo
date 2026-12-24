@@ -10,7 +10,7 @@ import { credentialsIssuedTotal } from '../../../monitoring/metrics'
 import { normalizeResults } from '../../../utils/ob3-results'
 import { signCredential } from '../../../utils/data-integrity'
 import { assertIssuerProfile } from '../../../utils/issuer-did'
-import { IssuanceError, bestEffort, rejectInvalid } from '../../../utils/issuance-outcome'
+import { IssuanceError, bestEffort, confirmSaved, failureReason, rejectInvalid } from '../../../utils/issuance-outcome'
 
 function assertDate(field: string, value: any) {
   if (value && Number.isNaN(new Date(value).getTime())) throw new Error(`${field} must be a valid date`)
@@ -48,15 +48,19 @@ export default ({ strapi }) => ({
     // false until the row is being written, undefined while the write is in
     // flight, true once it exists. Whatever fails, the caller gets this value.
     let credentialCreated: boolean | undefined = false
+    let credentialId: string | undefined
     try {
       // Validated before anything is created: a result a verifier cannot
       // resolve must fail the issue, not produce a half-meaningful credential.
-      const { achievementMetadata0023, normalizedResults, ...validated } = await rejectInvalid(() => {
-        assertIssuerProfile(achievement.creator?.id)
+      // Who may sign is a policy, not input: it refuses by itself (SigningNotAllowed).
+      assertIssuerProfile(achievement.creator?.id)
+      // The instance's own settings: if they are wrong it is not the caller's
+      // mistake, and the reason (variable names) stays in the server log.
+      issuerProfile(strapi, 'urn:validation:issuer')
+      const { achievementMetadata0023, normalizedResults, ...validated } = rejectInvalid(() => {
         const achievementMetadata0023 = normalizeAchievementMetadata(metadata?.achievement !== undefined ? metadata.achievement : achievement.metadata0023 ?? undefined)
         const subjectMetadata0023 = normalizeSubjectMetadata(metadata?.subject)
         if (recipient.name !== undefined) normalizeSubjectMetadata({ name: recipient.name })
-        issuerProfile(strapi, 'urn:validation:issuer')
         assertDate('expirationDate', expirationDate)
         assertDate('awardedDate', awardedDate)
         // Evidence is stored after the credential, so an item that cannot be
@@ -73,7 +77,7 @@ export default ({ strapi }) => ({
 
       // Snapshot the incoming name (or stored recipient for older callers).
       // It must not change later when the recipient edits their profile.
-      subjectMetadata0023 = await rejectInvalid(() => normalizeSubjectMetadata({ ...subjectMetadata0023,
+      subjectMetadata0023 = rejectInvalid(() => normalizeSubjectMetadata({ ...subjectMetadata0023,
         ...((subjectMetadata0023?.name || recipient.name || recipientEntity.name)
           ? { name: subjectMetadata0023?.name || recipient.name || recipientEntity.name } : {}) }))
 
@@ -86,7 +90,7 @@ export default ({ strapi }) => ({
       await this.claimRecipientProfile(recipientEntity, recipientUser)
 
       // Generate a unique credential ID
-      const credentialId = `urn:uuid:${this.generateUUID()}`
+      credentialId = `urn:uuid:${this.generateUUID()}`
 
       // Prepare the credential payload for signing (excluding proof)
       const credentialPayload = {
@@ -150,6 +154,7 @@ export default ({ strapi }) => ({
         if (error instanceof errors.ValidationError) credentialCreated = false
         throw error
       })
+      await confirmSaved(strapi, 'api::credential.credential', { credentialId })
       credentialCreated = true
 
       // Explicitly connect the credential to the recipient's profile.
@@ -208,6 +213,7 @@ export default ({ strapi }) => ({
       await strapi.entityService.update('api::credential.credential', credential.id, {
         data: { signedCredential: serializedCredential, proof: [serializedCredential.proof] },
       })
+      await confirmSaved(strapi, 'api::credential.credential', { credentialId, signedCredential: { $notNull: true } })
 
       // Send notification email to recipient
       let emailSent = false
@@ -234,8 +240,8 @@ export default ({ strapi }) => ({
           emailSent = true
         }
       } catch (e) {
-        console.error('Failed to send notification email:', e)
-        emailError = e.message
+        strapi.log.error(`[credential.issue] email for credential ${credential.id} failed: ${failureReason(e, [recipientEntity.email, recipientEntity.name, recipient.name])}`)
+        emailError = 'Failed to send notification email'
       }
 
       // The credential is complete: nothing below may fail the issuance.
@@ -278,8 +284,8 @@ export default ({ strapi }) => ({
         }
       }
     } catch (error) {
-      console.error('Error issuing credential:', error)
-      throw new IssuanceError(credentialCreated, error)
+      // The caller logs it, with what it knows about the request.
+      throw new IssuanceError(credentialCreated, error, credentialCreated === false ? undefined : credentialId)
     }
   },
 
@@ -406,7 +412,7 @@ export default ({ strapi }) => ({
 
       return newUser
     } catch (error) {
-      console.error('Error finding or creating user:', error)
+      strapi.log.error(`[credential] could not find or create the account of profile ${profile.id}: ${failureReason(error)}`)
       return null
     }
   },

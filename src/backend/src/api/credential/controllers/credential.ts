@@ -8,7 +8,7 @@ import { matchesRecipient } from '../../../utils/recipient-identity'
 import { isCredentialOwner, isPublicCredential, publicVerification } from '../services/holder-access'
 import { credentialsRevokedTotal } from '../../../monitoring/metrics'
 import { channelAlerts } from '../services/channel-alerts/index'
-import { bestEffort, failureReason, issuanceFailure } from '../../../utils/issuance-outcome'
+import { bestEffort, confirmSaved, failureReason, issuanceFailure } from '../../../utils/issuance-outcome'
 
 // Define types to help with type assertions
 interface Achievement {
@@ -82,8 +82,6 @@ export default factories.createCoreController('api::credential.credential', ({ s
   async issue(ctx) {
     let attempted = false
     try {
-      strapi.log.debug('[credential.issue] Request received:', ctx.request.body)
-      
       // Auth is enforced by the route config (users-permissions on mutating
       // routes). No in-controller auth bypass.
       const { data } = ctx.request.body
@@ -138,8 +136,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
 
       strapi.log.debug('[credential.issue] Processing with data:', { 
         achievementId, 
-        recipientId: recipient.id,
-        recipientName: recipient.name
+        recipientId: recipient.id
       })
 
       // Create the credential
@@ -217,10 +214,17 @@ export default factories.createCoreController('api::credential.credential', ({ s
     let credentialRevoked = false
     try {
       const { id } = ctx.params
-      const { reason } = ctx.request.body
+      const { reason } = ctx.request.body ?? {}
 
       if (!id) {
         return ctx.badRequest('Credential ID is required')
+      }
+      // The numeric row id, within what the database can compare it with.
+      if (!/^\d+$/.test(id) || Number(id) > 2147483647) {
+        return ctx.badRequest('Credential ID is not valid')
+      }
+      if (reason && typeof reason !== 'string') {
+        return ctx.badRequest('reason must be a string')
       }
 
       const existing: any = await strapi.entityService.findOne('api::credential.credential', id, {
@@ -241,6 +245,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
         },
       })
 
+      await confirmSaved(strapi, 'api::credential.credential', { id: existing.id, revoked: true })
       credentialRevoked = true
 
       // Also flip the bit in the issuer's status list, if this credential
@@ -277,13 +282,15 @@ export default factories.createCoreController('api::credential.credential', ({ s
 
       return { success: true, credential: updatedCredential }
     } catch (error) {
-      console.error('Error revoking credential:', error)
+      strapi.log.error(`[credential.revoke] Credential ${ctx.params.id}: ${failureReason(error)}`)
       // Marked as revoked, but the published status list still says it is
       // valid. Revoking again is safe and completes it.
       if (credentialRevoked) {
         return ctx.internalServerError('The credential was revoked but its status list was not updated. Try again.', { credentialRevoked })
       }
-      return ctx.badRequest(error.message || 'Failed to revoke credential')
+      // It may or may not be revoked (the connection can be cut while saving),
+      // so the answer claims neither.
+      return ctx.internalServerError('The revocation could not be confirmed. It is safe to try again.')
     }
   },
 
@@ -638,7 +645,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
       }
 
       attempted = true
-      const issuePromises = recipients.map(async (recipientData) => {
+      const issuePromises = recipients.map(async (recipientData, index) => {
         try {
           const recipient = { ...recipientData }
           const expirationDate = recipientData.expirationDate || undefined
@@ -661,7 +668,7 @@ export default factories.createCoreController('api::credential.credential', ({ s
           )
           return { success: true, recipient: recipientData.email, data: credential }
         } catch (error) {
-          strapi.log.error(`[credential.batchIssue] Error issuing to ${recipientData?.email}: ${failureReason(error)}`)
+          strapi.log.error(`[credential.batchIssue] Achievement ${achievementId}, recipient #${index}: ${failureReason(error)}`)
           // Same contract as issue(), per recipient. Without an IssuanceError
           // the service was never reached (e.g. a null recipient).
           const { message, details } = issuanceFailure(error, false)

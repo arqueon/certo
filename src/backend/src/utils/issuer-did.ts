@@ -1,3 +1,10 @@
+/**
+ * The issuer policy refuses this profile. Its message is shown to whoever
+ * asked to issue, so it must not name server settings. Database errors while
+ * checking the policy are not this class.
+ */
+export class SigningNotAllowed extends Error {}
+
 /** The host is configuration, never a request's Host/X-Forwarded-Host header. */
 export function issuerDid(strapi: any): string {
   const configured = process.env.ISSUER_DID_WEB_HOST
@@ -13,7 +20,7 @@ export function issuerDid(strapi: any): string {
 
 export function assertIssuerProfile(profileId: number | string) {
   if (process.env.ISSUER_DID_WEB_PROFILE_ID && String(profileId) !== process.env.ISSUER_DID_WEB_PROFILE_ID) {
-    throw new Error('Issuer profile is not authorized for this did:web')
+    throw new SigningNotAllowed('Issuer profile is not authorized for this did:web')
   }
 }
 

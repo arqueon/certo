@@ -2,9 +2,12 @@ import scannerFactory from '../scheduled-issuance-scanner';
 
 describe('ScheduledIssuanceScanner', () => {
   let scanner: ReturnType<typeof scannerFactory>;
+  const updateMany = jest.fn();
 
   beforeEach(() => {
+    updateMany.mockResolvedValue({ count: 1 });
     global.strapi = {
+      db: { query: () => ({ updateMany }) },
       entityService: {
         findMany: jest.fn(),
         findOne: jest.fn(),
@@ -44,6 +47,14 @@ describe('ScheduledIssuanceScanner', () => {
   });
 
   describe('processOne', () => {
+    it('leaves alone an item that another scan already took', async () => {
+      updateMany.mockResolvedValue({ count: 0 });
+      expect(await scanner.processOne({ id: 1, achievementId: 1, recipientEmail: 'a@b.com' })).toBeNull();
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 1, status: 'pending' } }));
+      expect(global.strapi.entityService.findOne).not.toHaveBeenCalled();
+      expect(global.strapi.entityService.update).not.toHaveBeenCalled();
+    });
+
     it('should mark as failed when achievement not found', async () => {
       (global.strapi.entityService.findOne as jest.Mock).mockResolvedValue(null);
       const item = { id: 1, achievementId: 99, recipientEmail: 'a@b.com' };

@@ -16,6 +16,7 @@ let child: ChildProcess | null = null
 let env: any
 let sequence = 0
 let people = 0
+let output = { stdout: '', stderr: '' }
 
 function ipc(message: Record<string, unknown>): Promise<any> {
   const id = ++sequence
@@ -48,6 +49,26 @@ async function patch(name: string) {
   await ipc({ type: 'patch', name, on: true })
   return () => ipc({ type: 'patch', name, on: false })
 }
+/** Really cuts the PostgreSQL connection at `statement` (see the server script). */
+type Moment = 'before' | 'atCommit' | 'afterCommit'
+async function cutAt(statement: string, when: Moment) {
+  const before = await ipc({ type: 'cut', data: { statement, when } })
+  // Undoing it checks that the cut happened: otherwise the case proves nothing.
+  return async () => expect(await ipc({ type: 'cut', data: null })).toBe(before + 1)
+}
+async function setting(name: string, value: string | null) {
+  const before = await ipc({ type: 'env', name, value })
+  return () => ipc({ type: 'env', name, value: before })
+}
+/** Everything the server has written to its log since the previous call. */
+async function serverLog() {
+  const mark = `mark-${++sequence}`
+  await ipc({ type: 'mark', name: mark })
+  while (!output.stdout.includes(mark) || !output.stderr.includes(mark)) await new Promise(resolve => setTimeout(resolve, 5))
+  const text = output.stdout + output.stderr
+  output = { stdout: '', stderr: '' }
+  return text
+}
 async function withoutTable(table: string) {
   await sql(`ALTER TABLE ${table} RENAME TO ${table}_away`)
   return () => sql(`ALTER TABLE ${table}_away RENAME TO ${table}`)
@@ -62,7 +83,7 @@ async function post(url: string, body: unknown, token: string | null = env.token
   const text = await response.text()
   return { status: response.status, text, body: text ? JSON.parse(text) : null }
 }
-const person = () => ({ name: 'Persona', email: `persona.${++people}@example.test` })
+const person = () => ({ name: 'Nombre Reservado', email: `persona.${++people}@example.test` })
 const request = (extra: Record<string, unknown> = {}) => ({ data: { achievementId: env.achievementId, recipient: person(), ...extra } })
 
 /** Published rows only: a credential also keeps its draft row. */
@@ -82,7 +103,7 @@ async function during<T>(fault: Promise<() => Promise<unknown>> | null, act: () 
 }
 
 function expectNoInternals(text: string) {
-  expect(text).not.toMatch(/internal detail|leak@|persona\.\d+@|insert into|update "|update `|select /i)
+  expect(text).not.toMatch(/internal detail|leak@|persona\.\d+@|insert into|update "|update `|select |smtp|Connection terminated|ISSUER_/i)
 }
 
 describe('outcome of a failed issuance', () => {
@@ -90,8 +111,8 @@ describe('outcome of a failed issuance', () => {
     env = await new Promise((resolve, reject) => {
       const stderr: string[] = []
       child = fork(path.resolve(__dirname, 'issuance-outcome-http.server.cjs'), [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
-      child.stdout?.resume()
-      child.stderr?.on('data', chunk => stderr.push(chunk.toString()))
+      child.stdout?.on('data', chunk => { output.stdout += chunk })
+      child.stderr?.on('data', chunk => { stderr.push(chunk.toString()); output.stderr += chunk })
       child.on('message', (message: any) => {
         if (message?.type === 'ready') resolve(message)
         else if (message?.type === 'error') reject(new Error(message.message))
@@ -109,6 +130,14 @@ describe('outcome of a failed issuance', () => {
       if (server.connected) server.send({ type: 'shutdown' })
     })
   }, 15_000)
+
+  // In every case, whatever fails: the server log never names the person.
+  let log = ''
+  beforeEach(async () => { log = ''; await serverLog() })
+  const readLog = async () => (log += await serverLog())
+  afterEach(async () => {
+    expect(await readLog()).not.toMatch(/persona\.\d+(@|%40)|Nombre Reservado|leak@|not-an-address@/)
+  })
 
   test('a complete issuance keeps its answer', async () => {
     const { answer, ...left } = await during(null, () => post(ISSUE, request({ evidence: [{ name: 'E', description: 'd' }] })))
@@ -155,6 +184,20 @@ describe('outcome of a failed issuance', () => {
     })
   })
 
+  test('a server that is not configured says so only in its log', async () => {
+    const { answer, ...left } = await during(setting('ISSUER_PROFILE_NAME', null), () => post(ISSUE, request()))
+    expect(answer.status).toBe(400)
+    expect(answer.body.error).toMatchObject({ message: 'Failed to issue credential', details: { credentialCreated: false } })
+    expect(await readLog()).toContain('ISSUER_PROFILE_NAME')
+    expect(left).toEqual({ live: 0, signed: 0 })
+  })
+  test('a profile that may not sign is told why', async () => {
+    const { answer, ...left } = await during(setting('ISSUER_DID_WEB_PROFILE_ID', '999999'), () => post(ISSUE, request()))
+    expect(answer.status).toBe(400)
+    expect(answer.body.error).toMatchObject({ message: 'Issuer profile is not authorized for this did:web', details: { credentialCreated: false } })
+    expect(left).toEqual({ live: 0, signed: 0 })
+  })
+
   test('401, 403 and 404 are the same as before', async () => {
     expect((await post(ISSUE, request(), 'not-a-token')).status).toBe(401)
     const forbidden = await post(ISSUE, request(), env.tokens.other)
@@ -178,6 +221,9 @@ describe('outcome of a failed issuance', () => {
       expect(answer.body.error.details).toEqual({ credentialCreated: true })
       expectNoInternals(answer.text)
       expect(left).toEqual({ live: 1, signed: 0 })
+      // Whoever looks into it needs to know which one.
+      const [{ credential_id: id }] = await sql('select credential_id from credentials order by id desc limit 1')
+      expect(await readLog()).toMatch(new RegExp(`\\[credential.issue\\].*internal detail.*${id}`))
     })
   })
 
@@ -195,14 +241,18 @@ describe('outcome of a failed issuance', () => {
   })
 
   describe('a finished issuance stays a success', () => {
-    test.each<[string, () => Promise<() => Promise<unknown>>]>([
-      ['the audit entry', () => failOn('audit_log_entries', 'INSERT')],
-      ['the email', () => patch('email')],
-      ['the webhooks', () => withoutTable('webhook_subscriptions')],
-    ])('%s fails', async (_name, fault) => {
+    test.each<[string, () => Promise<() => Promise<unknown>>, string]>([
+      ['the audit entry', () => failOn('audit_log_entries', 'INSERT'), 'credential.issue audit entry for credential ID by user USER failed'],
+      ['the email', () => patch('email'), 'email for credential ID failed: 550 5.1.1'],
+      ['the webhooks', () => withoutTable('webhook_subscriptions'), 'credential.issued webhook for credential ID failed'],
+    ])('%s fails', async (_name, fault, logged) => {
       const { answer, ...left } = await during(fault(), () => post(ISSUE, request()))
       expect(answer.status).toBe(200)
       expect(answer.body.openBadge.proof.type).toBe('DataIntegrityProof')
+      const { sent, error } = answer.body.notification
+      expect([sent, error]).toEqual(_name === 'the email' ? [false, 'Failed to send notification email'] : [true, null])
+      expect(answer.text).not.toMatch(/smtp|Relay|internal detail/)
+      expect(await readLog()).toContain(logged.replace('ID', answer.body.credential.id).replace('USER', env.issuerUserId))
       expect(left).toEqual({ live: 1, signed: 1 })
       const id = encodeURIComponent(answer.body.credential.credentialId)
       const verified: any = await (await fetch(`${env.baseUrl}/api/credentials/${id}/verify`)).json()
@@ -229,6 +279,15 @@ describe('outcome of a failed issuance', () => {
       expect(result).toMatchObject({ success: false, credentialCreated: true })
       expectNoInternals(result.error)
       expect(left).toEqual({ live: 1, signed: 0 })
+    })
+    test('the email failing is reported without the mail server or the address', async () => {
+      const { answer } = await during(patch('email'), () => post(BATCH, batch([person()])))
+      expect(answer.body.results[0].data.notification).toEqual({ sent: false, error: 'Failed to send notification email' })
+      expect(answer.text).not.toMatch(/smtp|Relay/)
+    })
+    test('the log tells recipients apart by position', async () => {
+      await post(BATCH, batch([person(), { name: 'Nombre Reservado', email: 'not-an-address@' }]))
+      expect(await readLog()).toContain(`Achievement ${env.achievementId}, recipient #1: email must be a valid email`)
     })
     test('an unknown outcome carries no credentialCreated', async () => {
       const { answer } = await during(patch('lostAnswer'), () => post(BATCH, batch([person()])))
@@ -279,6 +338,22 @@ describe('outcome of a failed issuance', () => {
       expect((await item()).status).toBe('pending')
       expect((await during(null, scan)).live).toBe(1)
     })
+    test('two scans at once issue it once', async () => {
+      const items = [await schedule(), await schedule(), await schedule()]
+      const { answer: answers, ...left } = await during(null, () => Promise.all([scan(), scan(), scan(), scan()]))
+      expect(left).toEqual({ live: 3, signed: 3 })
+      expect(answers.reduce((total, answer) => total + answer.body.data.issued, 0)).toBe(3)
+      expect(answers.reduce((total, answer) => total + answer.body.data.failed, 0)).toBe(0)
+      for (const item of items) expect((await item()).status).toBe('issued')
+    })
+    test('is either cancelled or issued, never both', async () => {
+      for (let round = 0; round < 5; round++) {
+        const item = await schedule()
+        const [{ id }] = await sql('select max(id) as id from scheduled_issuances')
+        const { answer: [cancelled], live: created } = await during(null, () => Promise.all([post(`/api/scheduled-issuances/${id}/cancel`, {}), scan()]))
+        expect([(await item()).status, cancelled.status, created]).toEqual(cancelled.status === 200 ? ['cancelled', 200, 0] : ['issued', 400, 1])
+      }
+    })
     test('an unfinished credential says it exists, without the reason', async () => {
       const item = await schedule()
       const { answer, live: created } = await during(patch('signing'), scan)
@@ -292,6 +367,11 @@ describe('outcome of a failed issuance', () => {
   })
 
   describe('renew and revoke', () => {
+    const expectUnconfirmed = (answer: any) => {
+      expect(answer.status).toBe(500)
+      expect(answer.body.error).toMatchObject({ message: 'The revocation could not be confirmed. It is safe to try again.', details: {} })
+      expectNoInternals(answer.text)
+    }
     const issued = async () => (await post(ISSUE, request())).body.credential.id
     const revoke = (id: number) => post(`/api/credentials/${id}/revoke`, { reason: 'test' })
 
@@ -309,6 +389,28 @@ describe('outcome of a failed issuance', () => {
         expect(answer.status).toBe(200)
       }
     })
+    test.each([['abc'], ['99999999999']])('revoking %s is rejected before asking the database', async id => {
+      const answer = await post(`/api/credentials/${id}/revoke`, {})
+      expect([answer.status, answer.body.error.message]).toEqual([400, 'Credential ID is not valid'])
+    })
+    test('revoking answers 401, 403 and 404 as before', async () => {
+      const id = await issued()
+      const revokeAs = (target: number, token: string) => post(`/api/credentials/${target}/revoke`, {}, token)
+      expect((await revokeAs(id, 'not-a-token')).status).toBe(401)
+      expect((await revokeAs(id, env.tokens.other)).body.error).toEqual({ status: 403, name: 'ForbiddenError', message: 'Only the owner of the issuer profile can revoke this credential', details: {} })
+      expect((await revokeAs(999999, env.tokens.issuer)).body.error).toEqual({ status: 404, name: 'NotFoundError', message: 'Credential not found', details: {} })
+    })
+    test.each<[string, () => Promise<() => Promise<unknown>>]>([
+      ['reading the credential', () => withoutTable('credentials')],
+      ['saving the revocation', () => failOn('credentials', 'UPDATE')],
+    ])('revoking claims nothing when %s fails', async (_name, fault) => {
+      const id = await issued()
+      const undo = await fault()
+      const answer = await revoke(id).finally(undo)
+      expectUnconfirmed(answer)
+      expect(await readLog()).toContain(`[credential.revoke] Credential ${id}: `)
+      expect((await revoke(id)).status).toBe(200)
+    })
     test('revoking is an error while the status list is not updated, and can be repeated', async () => {
       const id = await issued()
       const { answer } = await during(failOn('revocation_lists', 'UPDATE'), () => revoke(id))
@@ -316,6 +418,60 @@ describe('outcome of a failed issuance', () => {
       expect(answer.body.error.details).toEqual({ credentialRevoked: true })
       expectNoInternals(answer.text)
       expect((await revoke(id)).status).toBe(200)
+    })
+
+    const revokeCutting = async (statement: string, when: Moment) => {
+      const { credential: { id, credentialId } } = (await post(ISSUE, request())).body
+      const undo = await cutAt(statement, when)
+      const answer = await revoke(id)
+      await undo()
+      return { id, answer, revoked: await count('credentials', `credential_id = '${credentialId}' and published_at is not null and revoked`) }
+    }
+    ;(postgres ? test : test.skip).each<[Moment]>([['before'], ['atCommit']])('revoking claims nothing when the connection is cut (%s)', async when => {
+      const { id, answer, revoked } = await revokeCutting('update "public"."credentials" set "revoked"', when)
+      expectUnconfirmed(answer)
+      expect(revoked).toBe(0)
+      expect((await revoke(id)).status).toBe(200)
+    })
+    ;(postgres ? test : test.skip)('revoking is confirmed when only the answer of the database is lost', async () => {
+      const { answer, revoked } = await revokeCutting('update "public"."credentials" set "revoked"', 'afterCommit')
+      expect([answer.status, revoked]).toEqual([200, 1])
+    })
+    ;(postgres ? test : test.skip)('revoking is an error when the status list was not saved', async () => {
+      const { answer, revoked } = await revokeCutting('update "public"."revocation_lists"', 'atCommit')
+      expect([answer.status, answer.body.error?.details, revoked]).toEqual([500, { credentialRevoked: true }, 1])
+    })
+  })
+
+  ;(postgres ? describe : describe.skip)('the connection to PostgreSQL is cut', () => {
+    const insert = 'insert into "public"."credentials"'
+    test.each<[string, string, Moment, any, number]>([
+      ['before creating it', 'update "public"."revocation_lists"', 'before', { credentialCreated: false }, 0],
+      ['while creating it', insert, 'before', {}, 0],
+      ['when committing it', insert, 'atCommit', {}, 0],
+      ['while saving the signature', '"signed_credential" = $', 'before', { credentialCreated: true }, 1],
+      ['when committing the signature', '"signed_credential" = $', 'atCommit', { credentialCreated: true }, 1],
+    ])('%s', async (_name, statement, when, details, rows) => {
+      const { answer, ...left } = await during(cutAt(statement, when), () => post(ISSUE, request()))
+      expect(answer.status).toBe(details.credentialCreated === false ? 400 : 500)
+      expect(answer.body.error.details).toEqual(details)
+      expectNoInternals(answer.text)
+      expect(left).toEqual({ live: rows, signed: 0 })
+    })
+    test.each([insert, '"signed_credential" = $'])('after committing %s: it is complete', async statement => {
+      const { answer, ...left } = await during(cutAt(statement, 'afterCommit'), () => post(ISSUE, request()))
+      expect(answer.status).toBe(200)
+      expect(left).toEqual({ live: 1, signed: 1 })
+    })
+    test('while taking a scheduled item: it is never issued twice', async () => {
+      const id = await ipc({ type: 'schedule', data: {
+        status: 'pending', achievementId: env.achievementId, recipientEmail: person().email, scheduledDate: new Date(0).toISOString(), scheduledById: env.issuerUserId,
+      } })
+      const scan = () => post('/api/scheduled-issuances/run-check', {})
+      expect((await during(cutAt('update "public"."scheduled_issuances"', 'before'), scan)).live).toBe(0)
+      expect((await during(null, scan)).live).toBe(1)
+      expect((await during(null, scan)).live).toBe(0)
+      expect(await count('scheduled_issuances', `id = ${id} and status = 'issued'`)).toBe(1)
     })
   })
 })

@@ -10,6 +10,7 @@
  *   credentialCreated undefined  unknown: 500 without the field, do not retry
  */
 import { errors } from '@strapi/utils'
+import { SigningNotAllowed } from './issuer-did'
 
 const { ValidationError } = errors
 
@@ -17,20 +18,26 @@ const CREATED = 'The credential was created but its issuance did not finish. Che
 const UNKNOWN = 'The issuance failed and the credential may have been created. Check it before trying again.'
 
 export class IssuanceError extends Error {
-  constructor(readonly credentialCreated: boolean | undefined, readonly cause: any) {
+  constructor(readonly credentialCreated: boolean | undefined, readonly cause: any, readonly credentialId?: string) {
     super(credentialCreated === false
       // Only a rejected request explains itself. Anything else (SQL, signing
       // keys, network) is internal and stays in the server log.
-      ? (cause instanceof ValidationError ? cause.message : 'Failed to issue credential')
+      ? (cause instanceof ValidationError || cause instanceof SigningNotAllowed ? cause.message : 'Failed to issue credential')
       : credentialCreated ? CREATED : UNKNOWN)
     this.name = 'IssuanceError'
   }
 }
 
-/** Runs input checks that throw plain errors and marks them as a rejected request. */
-export async function rejectInvalid<T>(check: () => T | Promise<T>): Promise<T> {
+/**
+ * Runs input checks that throw plain errors and marks them as a rejected
+ * request, whose message the caller sees. Synchronous on purpose: whatever
+ * needs the database or the network goes outside, or its outage would be
+ * reported as the caller's mistake. A check that has to query something
+ * throws a ValidationError or SigningNotAllowed itself, only when it refuses.
+ */
+export function rejectInvalid<T>(check: () => T): T {
   try {
-    return await check()
+    return check()
   } catch (error: any) {
     throw error?.name === 'Error' ? new ValidationError(error.message) : error
   }
@@ -51,8 +58,39 @@ export function issuanceFailure(error: any, attempted: boolean) {
   }
 }
 
-/** The internal reason, for the server log only. */
-export const failureReason = (error: any): string => String(error?.cause?.message ?? error?.message ?? error)
+/**
+ * The internal reason, for the server log only, and without personal data:
+ * drivers quote the values they reject (SQLite puts them in the statement, a
+ * mail server names the mailbox). Never log the error object itself, whose
+ * extra fields repeat them. `personal` are values the caller knows are personal.
+ */
+export function failureReason(error: any, personal: unknown[] = []): string {
+  const cause = error?.cause ?? error
+  let reason = String(cause?.message ?? cause)
+    // `<statement with values> - <reason>`: keep the operation and its table.
+    .replace(/\b(insert into|update|delete from|select)\s+(?:distinct\s+)?(["`][^\s(,]*)[\s\S]* - /i, '$1 $2 - ')
+    .replace(/but the final value was:[\s\S]*/, 'but another type was sent')
+    .replace(/: "[\s\S]*"$/, ': [value]')
+  for (const value of personal) {
+    if (typeof value === 'string' && value.trim().length > 2) reason = reason.split(value.trim()).join('[personal data]')
+  }
+  reason = reason.replace(/[^\s<>"'`,;:()[\]]+(?:@|%40)[^\s<>"'`,;:()[\]]*/gi, '[email]')
+  const code = cause?.responseCode ?? cause?.code
+  const credential = error instanceof IssuanceError && error.credentialId ? ` (credential ${error.credentialId})` : ''
+  const frames = String(cause?.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 5)
+  return [`${reason}${code ? ` [${code}]` : ''}${credential}`, ...frames].join('\n')
+}
+
+/**
+ * Reads a row back before claiming that it was saved. Strapi's entityService
+ * does not fail when the connection is cut during COMMIT (knex settles
+ * `commit()` anyway), so its answer alone does not prove it.
+ */
+export async function confirmSaved(strapi: any, uid: string, where: Record<string, unknown>): Promise<void> {
+  if (!(await strapi.db.query(uid).findOne({ where, select: ['id'] }))) {
+    throw new Error(`${uid} was not saved: its transaction did not commit`)
+  }
+}
 
 /**
  * Runs a step that comes after the work is already done (audit log, webhooks,

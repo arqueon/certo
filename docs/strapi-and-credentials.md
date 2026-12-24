@@ -59,7 +59,8 @@ see [frontend.md](./frontend.md)) → Strapi's `credential` controller → the
    yet.
 9. Returns `{ credential, openBadge, notification: { sent, error } }` to the
    caller — email failures are caught and reported back as `notification.error`
-   rather than failing the whole request.
+   (a fixed text; the reason is in the server log) rather than failing the
+   whole request.
 
 ### When issuing fails
 
@@ -77,7 +78,13 @@ says what is left (`utils/issuance-outcome.ts`):
   `4xx`, a `5xx`, a timeout) has to be checked first. `401`, `403` and `404`
   are decided before anything is created and carry no field.
 - Error messages never include the internal reason, which is in the server
-  log. Only a rejected request explains what was wrong with it.
+  log. Only a rejected request, or a profile that the issuer policy does not
+  let sign, explains what was wrong.
+- The server log names the credential, the position in the batch or the
+  scheduled item, never the person (`failureReason` removes the values that
+  drivers and mail servers quote).
+- What the answer claims is read back from the database first: Strapi's
+  `entityService` does not fail when the connection is cut during `COMMIT`.
 - The webhooks, the email, the channel alerts and the audit entry come after
   the credential is complete. Their failure is logged and the answer is still
   `200`. If the audit entry cannot be written, the log line keeps the
@@ -86,8 +93,9 @@ says what is left (`utils/issuance-outcome.ts`):
 - `POST /api/credentials/:id/renew` follows the same table.
   `POST /api/credentials/batch-issue` answers `200` and puts
   `credentialCreated` in each failed entry of `results`, with the same meaning.
-- A scheduled issuance leaves the queue before it is issued, so the next scan
-  never issues it again. If the outcome is uncertain, the item stays `failed`
+- A scheduled issuance leaves the queue before it is issued, in one conditional
+  statement, so neither the next scan nor one running at the same time issues
+  it again, and it cannot be cancelled halfway. If the outcome is uncertain, the item stays `failed`
   and its `failureReason` says to check whether the credential exists.
 
 ## The email provider now reads from env
@@ -151,7 +159,9 @@ issuance time (`credential.ts`'s `issue()`, via
 
 If the row is marked as revoked but the status list cannot be updated, the
 answer is `500` with `error.details.credentialRevoked: true`; revoking again is
-safe and completes it. A failing event or audit entry is logged and does not
+safe and completes it. Any other unexpected failure is a `500` without that
+field: the credential may or may not be revoked. `400` is only for a request
+that was rejected before reading anything. A failing event or audit entry is logged and does not
 change the answer.
 
 ## Webhooks

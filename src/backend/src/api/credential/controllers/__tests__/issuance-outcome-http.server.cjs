@@ -1,10 +1,12 @@
 // Real Strapi 5 HTTP server for issuance-outcome-http.test.ts. SQLite by
 // default, PostgreSQL with `TEST_DATABASE_CLIENT=postgres` plus DATABASE_*.
 // The test makes individual steps fail over IPC: `sql` runs statements (used
-// to install triggers), `patch` breaks what has no table of its own.
+// to install triggers), `patch` breaks what has no table of its own, and `cut`
+// really cuts the connection to PostgreSQL, which goes through a proxy here.
 'use strict'
 
 const fs = require('node:fs')
+const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
 const { randomBytes } = require('node:crypto')
@@ -38,6 +40,8 @@ Object.assign(process.env, {
   STRAPI_TELEMETRY_DISABLED: 'true',
   XDG_CONFIG_HOME: tmpDir,
   RATE_LIMIT_MAX: '100000',
+  // Prints every field of each entry, so the test can look for personal data.
+  LOG_FORMAT_JSON: 'true',
 })
 
 fs.mkdirSync(path.join(backendDir, 'public/uploads'), { recursive: true })
@@ -56,7 +60,45 @@ const reply = payload => { if (process.connected) process.send(payload) }
 process.on('SIGTERM', () => void shutdown())
 process.on('disconnect', () => void shutdown())
 
+// `before`: the statement never reaches the server. `atCommit`: it does, but the
+// COMMIT of its transaction does not. `afterCommit`: the server commits and
+// the answer is lost on the way back.
+let cut = null
+let cuts = 0
+function startProxy() {
+  const target = { host: process.env.DATABASE_HOST, port: Number(process.env.DATABASE_PORT || 5432) }
+  const proxy = net.createServer(client => {
+    const server = net.connect(target)
+    const drop = () => { client.destroy(); server.destroy() }
+    let matched = false
+    let committing = false
+    client.on('data', chunk => {
+      const text = chunk.toString('latin1')
+      if (cut && text.includes(cut.statement)) {
+        matched = true
+        if (cut.when === 'before') { cut = null; cuts++; return drop() }
+      }
+      if (matched && /COMMIT/.test(text)) {
+        if (cut?.when === 'atCommit') { cut = null; cuts++; return drop() }
+        committing = true
+      }
+      server.write(chunk)
+    })
+    server.on('data', chunk => {
+      if (committing && chunk.toString('latin1').includes('COMMIT')) { cut = null; cuts++; return drop() }
+      client.write(chunk)
+    })
+    for (const socket of [client, server]) { socket.on('error', drop); socket.on('close', drop) }
+  })
+  return new Promise(resolve => proxy.listen(0, '127.0.0.1', () => {
+    proxy.unref()
+    Object.assign(process.env, { DATABASE_HOST: '127.0.0.1', DATABASE_PORT: String(proxy.address().port) })
+    resolve()
+  }))
+}
+
 async function main() {
+  if (dbClient === 'postgres') await startProxy()
   const context = await compileStrapi({ appDir: backendDir })
   app = await createStrapi({ ...context, autoReload: false, serveAdminPanel: false }).load()
 
@@ -70,7 +112,12 @@ async function main() {
   }
   const email = app.plugin('email').service('email')
   email.send = async () => ({})
-  breakable('email', email, 'send')
+  const send = email.send
+  // What a mail server answers: its own name and the mailbox.
+  email.send = async message => {
+    if (broken.has('email')) throw Object.assign(new Error(`550 5.1.1 <${message.to}>: Relay access denied on smtp.internal.lan:587`), { responseCode: 550 })
+    return send(message)
+  }
   breakable('signing', app.service('api::credential.open-badge'), 'serializeCredential')
   breakable('eventBus', app.eventBus, 'publish')
   // The write is committed and only then the caller loses the answer.
@@ -103,7 +150,7 @@ async function main() {
     data: { name: 'Example', description: 'd', achievementId: 'example', achievementType: 'Badge', creator: profile.id, criteria: { narrative: 'x' }, publishedAt },
   })
 
-  process.on('message', async ({ type, id, sql, name, on, data }) => {
+  process.on('message', async ({ type, id, sql, name, on, data, value }) => {
     if (type === 'shutdown') return shutdown()
     try {
       let result = null
@@ -112,6 +159,16 @@ async function main() {
         result = raw?.rows ?? raw
       } else if (type === 'patch') {
         broken[on ? 'add' : 'delete'](name)
+      } else if (type === 'env') {
+        result = process.env[name] ?? null
+        if (value === null) delete process.env[name]
+        else process.env[name] = value
+      } else if (type === 'cut') {
+        cut = data
+        result = cuts
+      } else if (type === 'mark') {
+        process.stdout.write(`${name}\n`)
+        process.stderr.write(`${name}\n`)
       } else if (type === 'schedule') {
         result = (await app.entityService.create('api::scheduled-issuance.scheduled-issuance', { data })).id
       }
