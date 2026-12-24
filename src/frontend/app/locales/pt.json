@@ -300,7 +300,58 @@
     "addRecipient": "Adicionar destinatário",
     "issue": "Emitir credenciais",
     "success": "Certificados emitidos com sucesso",
-    "error": "Erro ao emitir certificados"
+    "error": "Erro ao emitir certificados",
+    "results": {
+      "heading": "Resultados da emissão em lote",
+      "caption": "Resultado da emissão por destinatário",
+      "dismiss": "Fechar",
+      "unknownRecipient": "Destinatário #{index}",
+      "columns": {
+        "recipient": "Destinatário",
+        "status": "Status",
+        "details": "Detalhes"
+      },
+      "counts": {
+        "issued": "{count} emitidas",
+        "issuedNoEmail": "{count} emitidas sem e-mail",
+        "notIssued": "{count} não emitidas",
+        "checkBeforeRetry": "{count} para verificar antes de repetir"
+      },
+      "status": {
+        "issued": "Emitida",
+        "issuedNoEmail": "Emitida (sem e-mail)",
+        "notIssued": "Não emitida",
+        "checkBeforeRetry": "Verificar antes de repetir"
+      },
+      "detail": {
+        "issued": "Credencial emitida.",
+        "issuedNoEmail": "A credencial já foi emitida; não a emita novamente. O e-mail de aviso não pôde ser enviado.",
+        "notIssued": "Nenhuma credencial foi criada.",
+        "checkCreatedUnfinished": "A credencial foi criada, mas a emissão não terminou. Verifique-a antes de emitir novamente.",
+        "checkUnknown": "Não foi possível confirmar se a credencial foi criada. Verifique antes de emitir novamente."
+      },
+      "summary": {
+        "allIssuedTitle": "Credenciais emitidas",
+        "allIssuedBody": "Todas as credenciais do lote foram emitidas.",
+        "issuedNoEmailTitle": "Credenciais emitidas, mas alguns e-mails de aviso não puderam ser enviados",
+        "issuedNoEmailBody": "Não emita estas credenciais novamente. Apenas o envio do e-mail de aviso não pôde ser concluído.",
+        "partialTitle": "Lote concluído com algumas credenciais não emitidas",
+        "partialBody": "Revise cada destinatário abaixo. Não reemita destinatários já marcados como emitidos.",
+        "partialWithEmailWarningBody": "Revise cada destinatário abaixo. Não reemita destinatários marcados como emitidos, incluindo aqueles cujo e-mail não pôde ser enviado.",
+        "allNotIssuedTitle": "Nenhuma credencial foi emitida",
+        "allNotIssuedBody": "Nenhuma credencial foi criada neste lote. Corrija os erros informados antes de tentar novamente.",
+        "checkBeforeRetryTitle": "Verifique os resultados antes de emitir novamente",
+        "checkBeforeRetryBody": "Uma ou mais credenciais podem ter sido criadas sem confirmação completa. Verifique as credenciais existentes antes de repetir."
+      },
+      "requestError": {
+        "notIssuedTitle": "Nenhuma credencial foi emitida",
+        "notIssuedBody": "A solicitação foi recusada antes de criar qualquer credencial. Corrija o problema e tente novamente.",
+        "createdUnfinishedTitle": "Verifique as credenciais antes de emitir novamente",
+        "createdUnfinishedBody": "Pelo menos uma credencial foi criada, mas a emissão não terminou. Verifique as credenciais existentes antes de repetir este lote.",
+        "unknownTitle": "Não foi possível confirmar a emissão — verifique antes de repetir",
+        "unknownBody": "Não se sabe se as credenciais foram criadas. Verifique as credenciais existentes antes de emitir este lote novamente."
+      }
+    }
   },
   "about": {
     "title": "Sobre Certo",

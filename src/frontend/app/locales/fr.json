@@ -300,7 +300,58 @@
     "addRecipient": "Ajouter un destinataire",
     "issue": "Émettre les justificatifs",
     "success": "Certificats émis avec succès",
-    "error": "Échec de l'émission des certificats"
+    "error": "Échec de l'émission des certificats",
+    "results": {
+      "heading": "Résultats de l'émission par lot",
+      "caption": "Résultat de l'émission par destinataire",
+      "dismiss": "Fermer",
+      "unknownRecipient": "Destinataire #{index}",
+      "columns": {
+        "recipient": "Destinataire",
+        "status": "Statut",
+        "details": "Détails"
+      },
+      "counts": {
+        "issued": "{count} émis",
+        "issuedNoEmail": "{count} émis sans e-mail",
+        "notIssued": "{count} non émis",
+        "checkBeforeRetry": "{count} à vérifier avant de réessayer"
+      },
+      "status": {
+        "issued": "Émis",
+        "issuedNoEmail": "Émis (e-mail non envoyé)",
+        "notIssued": "Non émis",
+        "checkBeforeRetry": "Vérifier avant de réessayer"
+      },
+      "detail": {
+        "issued": "Justificatif émis.",
+        "issuedNoEmail": "Le justificatif a déjà été émis ; ne le réémettez pas. L'e-mail de notification n'a pas pu être envoyé.",
+        "notIssued": "Aucun justificatif n'a été créé.",
+        "checkCreatedUnfinished": "Le justificatif a été créé, mais son émission ne s'est pas terminée. Vérifiez-le avant de réémettre.",
+        "checkUnknown": "Impossible de confirmer si le justificatif a été créé. Vérifiez avant de réémettre."
+      },
+      "summary": {
+        "allIssuedTitle": "Justificatifs émis",
+        "allIssuedBody": "Tous les justificatifs du lot ont été émis.",
+        "issuedNoEmailTitle": "Justificatifs émis, mais certains e-mails n'ont pas pu être envoyés",
+        "issuedNoEmailBody": "Ne réémettez pas ces justificatifs. Seul l'envoi de l'e-mail de notification n'a pas abouti.",
+        "partialTitle": "Lot traité avec certains justificatifs non émis",
+        "partialBody": "Vérifiez chaque destinataire ci-dessous. Ne réémettez pas les justificatifs déjà marqués comme émis.",
+        "partialWithEmailWarningBody": "Vérifiez chaque destinataire ci-dessous. Ne réémettez pas les justificatifs marqués comme émis, y compris ceux dont l'e-mail n'a pas pu être envoyé.",
+        "allNotIssuedTitle": "Aucun justificatif n'a été émis",
+        "allNotIssuedBody": "Aucun justificatif n'a été créé pour ce lot. Corrigez les erreurs signalées avant de réessayer.",
+        "checkBeforeRetryTitle": "Vérifiez les résultats avant de réémettre",
+        "checkBeforeRetryBody": "Un ou plusieurs justificatifs ont peut-être été créés sans confirmation complète. Vérifiez les justificatifs existants avant de répéter."
+      },
+      "requestError": {
+        "notIssuedTitle": "Aucun justificatif n'a été émis",
+        "notIssuedBody": "La requête a été rejetée avant la création d'un justificatif. Corrigez le problème et réessayez.",
+        "createdUnfinishedTitle": "Vérifiez les justificatifs avant de réémettre",
+        "createdUnfinishedBody": "Au moins un justificatif a été créé, mais l'émission ne s'est pas terminée. Vérifiez les justificatifs existants avant de répéter ce lot.",
+        "unknownTitle": "L'émission n'a pas pu être confirmée — vérifiez avant de réessayer",
+        "unknownBody": "On ignore si les justificatifs ont été créés. Vérifiez les justificatifs existants avant de réémettre ce lot."
+      }
+    }
   },
   "about": {
     "title": "À propos de Certo",

@@ -309,7 +309,58 @@
     "addRecipient": "Add recipient",
     "issue": "Issue Credentials",
     "success": "Certificates issued successfully",
-    "error": "Failed to issue certificates"
+    "error": "Failed to issue certificates",
+    "results": {
+      "heading": "Batch issuance results",
+      "caption": "Issuance outcome per recipient",
+      "dismiss": "Dismiss",
+      "unknownRecipient": "Recipient #{index}",
+      "columns": {
+        "recipient": "Recipient",
+        "status": "Status",
+        "details": "Details"
+      },
+      "counts": {
+        "issued": "{count} issued",
+        "issuedNoEmail": "{count} issued without email",
+        "notIssued": "{count} not issued",
+        "checkBeforeRetry": "{count} to check before retrying"
+      },
+      "status": {
+        "issued": "Issued",
+        "issuedNoEmail": "Issued (email not sent)",
+        "notIssued": "Not issued",
+        "checkBeforeRetry": "Check before retrying"
+      },
+      "detail": {
+        "issued": "Credential issued.",
+        "issuedNoEmail": "The credential was already issued; do not issue it again. The notification email could not be sent.",
+        "notIssued": "No credential was created.",
+        "checkCreatedUnfinished": "The credential was created, but issuance did not finish. Check it before issuing again.",
+        "checkUnknown": "Could not confirm whether the credential was created. Check before issuing again."
+      },
+      "summary": {
+        "allIssuedTitle": "Credentials issued",
+        "allIssuedBody": "Every credential in the batch was issued.",
+        "issuedNoEmailTitle": "Credentials issued, but some notification emails could not be sent",
+        "issuedNoEmailBody": "Do not issue these credentials again. Only the notification email could not be sent.",
+        "partialTitle": "Batch finished with some credentials not issued",
+        "partialBody": "Review each recipient below. Do not re-issue recipients already marked as issued.",
+        "partialWithEmailWarningBody": "Review each recipient below. Do not re-issue recipients marked as issued, including those whose notification email could not be sent.",
+        "allNotIssuedTitle": "No credentials were issued",
+        "allNotIssuedBody": "No credentials were created for this batch. Fix the reported errors before trying again.",
+        "checkBeforeRetryTitle": "Check results before issuing again",
+        "checkBeforeRetryBody": "One or more credentials may have been created without a confirmed finish. Verify existing credentials before repeating any row."
+      },
+      "requestError": {
+        "notIssuedTitle": "No credentials were issued",
+        "notIssuedBody": "The request was rejected before creating any credential. Fix the issue and try again.",
+        "createdUnfinishedTitle": "Check credentials before issuing again",
+        "createdUnfinishedBody": "At least one credential was created, but issuance did not finish. Verify existing credentials before repeating this batch.",
+        "unknownTitle": "Issuance could not be confirmed — check before retrying",
+        "unknownBody": "It is not known whether credentials were created. Check existing credentials before issuing this batch again."
+      }
+    }
   },
   "about": {
     "title": "About Certo",

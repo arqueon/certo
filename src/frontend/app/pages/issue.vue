@@ -1,6 +1,20 @@
 <script setup lang="ts">
-const websiteUrl = useWebsiteUrl()
 import type { Recipient } from '~/composables/useApiClient'
+import type {
+  BatchIssueResultRow,
+  BatchSummaryTone,
+  ClassifiedIssuanceRow,
+  ClassifiedRequestError,
+  IssuanceRowStatus,
+} from '~/utils/issuance-results'
+import {
+  classifyBatchRequestError,
+  classifyBatchRow,
+  hasSubmittableRecipients,
+  summarizeBatchResults,
+} from '~/utils/issuance-results'
+
+const websiteUrl = useWebsiteUrl()
 const { t, intlLocale } = useI18n()
 const pageDescription = ref('Issue badges utilizing Certo software')
 
@@ -61,12 +75,24 @@ const selectedTemplate = ref<Template | null>(null)
 const recipients = ref<Recipient[]>([{ name: '', email: '', expirationDate: '' }])
 const issueDate = ref(new Date().toISOString().split('T')[0])
 const isLoading = ref(false)
-const isSuccess = ref(false)
 const error = ref<string | null>(null)
-const submissionError = ref<string | null>(null)
 const isLoadingTemplates = ref(false)
 const csvUploaded = ref(false)
-const batchResults = ref<any[]>([])
+const csvInputRef = ref<HTMLInputElement | null>(null)
+const batchResults = ref<ClassifiedIssuanceRow[]>([])
+const requestOutcome = ref<ClassifiedRequestError | null>(null)
+
+const batchSummary = computed(() => summarizeBatchResults(batchResults.value))
+const canSubmit = computed(() =>
+  !isLoading.value
+  && Boolean(selectedTemplate.value)
+  && hasSubmittableRecipients(recipients.value),
+)
+const activeRecipientCount = computed(() =>
+  csvUploaded.value
+    ? recipients.value.length
+    : (hasSubmittableRecipients(recipients.value) ? recipients.value.length : 0),
+)
 
 // Load available badges
 async function loadTemplates() {
@@ -264,59 +290,147 @@ function handleFileUpload(event: Event) {
   reader.readAsText(file)
 }
 
-function clearCsvRecipients() {
+function resetBatchInputs() {
   recipients.value = [{ name: '', email: '', expirationDate: '' }]
   csvUploaded.value = false
+  if (csvInputRef.value) {
+    csvInputRef.value.value = ''
+  }
+}
+
+function clearCsvRecipients() {
+  resetBatchInputs()
+}
+
+function dismissResults() {
+  batchResults.value = []
+  requestOutcome.value = null
 }
 
 async function handleIssue() {
-  if (!selectedTemplate.value || !recipients.value.length) {
+  if (!selectedTemplate.value || !hasSubmittableRecipients(recipients.value)) {
     console.warn('Cannot issue: missing template or recipients')
     return
   }
 
+  const submittedRecipients = recipients.value.map(recipient => ({ ...recipient }))
+
   isLoading.value = true
-  submissionError.value = null
-  isSuccess.value = false
+  requestOutcome.value = null
   batchResults.value = []
 
   try {
     const response = await apiClient.batchIssueBadges(
       selectedTemplate.value.id,
-      recipients.value
+      submittedRecipients
     )
-    if (response && Array.isArray(response.results)) {
-      batchResults.value = response.results
-      isSuccess.value = response.results.every((r: { success: boolean }) => r.success)
+    if (response && Array.isArray(response.results) && response.results.length > 0) {
+      batchResults.value = response.results.map((row: BatchIssueResultRow, idx: number) => {
+        const fallback = submittedRecipients[idx]?.email || submittedRecipients[idx]?.name || ''
+        return classifyBatchRow(row, fallback)
+      })
     }
     else {
-      isSuccess.value = true
+      requestOutcome.value = classifyBatchRequestError(new Error('Unexpected batch issuance response'))
     }
-    clearForm()
+    resetBatchInputs()
   }
   catch (err) {
     console.error('Error issuing badges:', err)
-    if (err instanceof Error) {
-      submissionError.value = err.message
+    const classified = classifyBatchRequestError(err)
+    requestOutcome.value = classified
+    if (classified.shouldClearInputs) {
+      resetBatchInputs()
     }
-    else {
-      submissionError.value = 'Failed to issue credentials'
-    }
-    isSuccess.value = false
   }
   finally {
     isLoading.value = false
   }
 }
 
-function clearForm() {
-  selectedTemplate.value = null
-  recipients.value = [{ name: '', email: '', expirationDate: '' }]
-  csvUploaded.value = false
-  isSuccess.value = false
-  error.value = null
-  submissionError.value = null
-  batchResults.value = []
+function rowStatusLabel(status: IssuanceRowStatus): string {
+  if (status === 'issued') {
+    return t('issue.results.status.issued')
+  }
+  if (status === 'issued_no_email') {
+    return t('issue.results.status.issuedNoEmail')
+  }
+  if (status === 'not_issued') {
+    return t('issue.results.status.notIssued')
+  }
+  return t('issue.results.status.checkBeforeRetry')
+}
+
+function rowStatusIcon(status: IssuanceRowStatus): string {
+  if (status === 'issued') {
+    return 'i-heroicons-check-circle'
+  }
+  if (status === 'issued_no_email') {
+    return 'i-heroicons-exclamation-triangle'
+  }
+  if (status === 'not_issued') {
+    return 'i-heroicons-x-circle'
+  }
+  return 'i-heroicons-question-mark-circle'
+}
+
+function rowStatusBadgeClass(status: IssuanceRowStatus): string {
+  if (status === 'issued') {
+    return 'bg-emerald-50 text-emerald-900 border-emerald-400 border-solid'
+  }
+  if (status === 'issued_no_email') {
+    return 'bg-amber-50 text-amber-950 border-amber-500 border-dashed'
+  }
+  if (status === 'not_issued') {
+    return 'bg-red-50 text-red-900 border-red-400 border-solid'
+  }
+  return 'bg-indigo-50 text-indigo-950 border-indigo-500 border-dotted'
+}
+
+function rowDetailText(row: ClassifiedIssuanceRow): string {
+  if (row.status === 'issued') {
+    return t('issue.results.detail.issued')
+  }
+  if (row.status === 'issued_no_email') {
+    return t('issue.results.detail.issuedNoEmail')
+  }
+  if (row.status === 'not_issued') {
+    const base = t('issue.results.detail.notIssued')
+    return row.errorReason ? `${base} ${row.errorReason}` : base
+  }
+  return row.credentialCreated === true
+    ? t('issue.results.detail.checkCreatedUnfinished')
+    : t('issue.results.detail.checkUnknown')
+}
+
+function rowRecipientLabel(row: ClassifiedIssuanceRow, idx: number): string {
+  return row.recipient || t('issue.results.unknownRecipient', { index: idx + 1 })
+}
+
+function summaryBannerClass(tone: BatchSummaryTone): string {
+  if (tone === 'success') {
+    return 'bg-emerald-50 border-emerald-400 border-solid text-emerald-950'
+  }
+  if (tone === 'warning') {
+    return 'bg-amber-50 border-amber-500 border-dashed text-amber-950'
+  }
+  if (tone === 'error') {
+    return 'bg-red-50 border-red-400 border-solid text-red-950'
+  }
+  return 'bg-indigo-50 border-indigo-500 border-dotted text-indigo-950'
+}
+
+function summaryIcon(tone: BatchSummaryTone): string {
+  if (tone === 'success') {
+    return 'i-heroicons-check-circle text-emerald-700'
+  }
+  if (tone === 'warning') {
+    return 'i-heroicons-exclamation-triangle text-amber-700'
+  }
+  if (tone === 'error') {
+    return 'i-heroicons-x-circle text-red-700'
+  }
+  return 'i-heroicons-question-mark-circle text-indigo-700'
 }
 
 function formatDate(date: string) {
@@ -457,6 +571,7 @@ function formatDate(date: string) {
                           <span>Upload CSV</span>
                           <input
                             id="csv-upload"
+                            ref="csvInputRef"
                             name="csv-upload"
                             type="file"
                             class="sr-only"
@@ -494,8 +609,8 @@ function formatDate(date: string) {
                   </div>
 
                   <!-- If no CSV, show single manual entry -->
-                  <div v-else class="flex gap-4">
-                    <div class="flex-1">
+                  <div v-else class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
                       <input
                         v-model="recipients[0].name"
                         type="text"
@@ -503,7 +618,7 @@ function formatDate(date: string) {
                         placeholder="Recipient name"
                       >
                     </div>
-                    <div class="flex-1">
+                    <div>
                       <input
                         v-model="recipients[0].email"
                         type="email"
@@ -511,7 +626,7 @@ function formatDate(date: string) {
                         placeholder="Email address"
                       >
                     </div>
-                    <div class="flex-1">
+                    <div>
                       <input
                         v-model="recipients[0].expirationDate"
                         type="date"
@@ -536,86 +651,181 @@ function formatDate(date: string) {
                 >
               </div>
 
-              <!-- Success & Error Messages -->
-              <div class="space-y-4">
-                <!-- Success Message -->
-                <div v-if="isSuccess" class="rounded-lg bg-green-50 p-4">
-                  <div class="flex">
-                    <div class="flex-shrink-0">
-                      <div class="w-5 h-5 i-heroicons-check-circle text-green-400" />
+              <!-- Issuance Outcome & Batch Results -->
+              <div v-if="batchSummary || requestOutcome" class="space-y-4">
+                <!-- Batch Summary Banner -->
+                <div
+                  v-if="batchSummary"
+                  :role="batchSummary.tone === 'caution' || batchSummary.tone === 'error' ? 'alert' : 'status'"
+                  :aria-live="batchSummary.tone === 'caution' || batchSummary.tone === 'error' ? 'assertive' : 'polite'"
+                  data-testid="batch-summary"
+                  :data-tone="batchSummary.tone"
+                  class="rounded-lg border-2 p-4"
+                  :class="summaryBannerClass(batchSummary.tone)"
+                >
+                  <div class="flex items-start gap-3">
+                    <div class="shrink-0 mt-0.5">
+                      <span class="w-5 h-5" :class="summaryIcon(batchSummary.tone)" aria-hidden="true" />
                     </div>
-                    <div class="ml-3">
-                      <p class="text-sm font-medium text-green-800">
-                        Certificates issued successfully!
+                    <div class="min-w-0 flex-1 space-y-2">
+                      <p class="text-sm font-semibold">
+                        {{ t(batchSummary.titleKey) }}
                       </p>
+                      <p class="text-sm">
+                        {{ t(batchSummary.descriptionKey) }}
+                      </p>
+                      <ul class="flex flex-wrap gap-2 pt-1 text-xs font-semibold" data-testid="batch-summary-counts">
+                        <li
+                          v-if="batchSummary.issued > 0"
+                          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-400 bg-white/80 text-emerald-900"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-check-circle shrink-0" aria-hidden="true" />
+                          <span>{{ t('issue.results.counts.issued', { count: batchSummary.issued }) }}</span>
+                        </li>
+                        <li
+                          v-if="batchSummary.issuedNoEmail > 0"
+                          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-dashed border-amber-500 bg-white/80 text-amber-950"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-exclamation-triangle shrink-0" aria-hidden="true" />
+                          <span>{{ t('issue.results.counts.issuedNoEmail', { count: batchSummary.issuedNoEmail }) }}</span>
+                        </li>
+                        <li
+                          v-if="batchSummary.checkBeforeRetry > 0"
+                          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-dotted border-indigo-500 bg-white/80 text-indigo-950"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-question-mark-circle shrink-0" aria-hidden="true" />
+                          <span>{{ t('issue.results.counts.checkBeforeRetry', { count: batchSummary.checkBeforeRetry }) }}</span>
+                        </li>
+                        <li
+                          v-if="batchSummary.notIssued > 0"
+                          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-red-400 bg-white/80 text-red-900"
+                        >
+                          <span class="w-3.5 h-3.5 i-heroicons-x-circle shrink-0" aria-hidden="true" />
+                          <span>{{ t('issue.results.counts.notIssued', { count: batchSummary.notIssued }) }}</span>
+                        </li>
+                      </ul>
                     </div>
-                    <div class="ml-auto pl-3">
-                      <div class="-mx-1.5 -my-1.5">
-                        <button type="button" class="inline-flex bg-green-50 rounded-md p-1.5 text-green-500 hover:bg-green-100 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-green-50 focus:ring-green-600" @click="isSuccess = false">
-                          <span class="sr-only">Dismiss</span>
-                          <div class="w-5 h-5 i-heroicons-x-mark" />
-                        </button>
-                      </div>
+                    <div class="shrink-0">
+                      <button
+                        type="button"
+                        class="inline-flex items-center justify-center min-h-9 min-w-9 rounded-md p-1.5 hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current"
+                        data-testid="dismiss-results"
+                        @click="dismissResults"
+                      >
+                        <span class="sr-only">{{ t('issue.results.dismiss') }}</span>
+                        <span class="w-5 h-5 i-heroicons-x-mark" aria-hidden="true" />
+                      </button>
                     </div>
                   </div>
                 </div>
 
                 <!-- Batch Results Table -->
-                <div v-if="batchResults.length > 0" class="rounded-lg bg-gray-50 p-4">
-                  <h3 class="font-medium mb-2">
-                    Batch Issuance Results
-                  </h3>
-                  <div class="overflow-x-auto">
-                    <table class="min-w-full text-sm border rounded-lg">
-                      <thead>
-                        <tr class="bg-gray-100">
-                          <th class="px-4 py-2 text-left">
-                            Email
-                          </th>
-                          <th class="px-4 py-2 text-left">
-                            Status
-                          </th>
-                          <th class="px-4 py-2 text-left">
-                            Error
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr v-for="(row, idx) in batchResults" :key="row.recipient ?? idx">
-                          <td class="px-4 py-2">
-                            {{ row.recipient }}
-                          </td>
-                          <td class="px-4 py-2">
-                            <span v-if="row.success" class="text-green-600">Success</span>
-                            <span v-else class="text-red-600">Failed</span>
-                          </td>
-                          <td class="px-4 py-2 text-xs text-red-500">
-                            {{ row.error || '' }}
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
+                <div
+                  v-if="batchResults.length > 0"
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="batch-results-caption"
+                  class="issue-results-wrapper rounded-lg border border-gray-200 bg-white"
+                  data-testid="batch-results-region"
+                >
+                  <table
+                    class="issue-results-table min-w-full text-sm"
+                    :style="{
+                      '--label-status': JSON.stringify(t('issue.results.columns.status')),
+                      '--label-details': JSON.stringify(t('issue.results.columns.details')),
+                    }"
+                  >
+                    <caption
+                      id="batch-results-caption"
+                      class="px-4 py-3 text-left font-semibold text-text-primary bg-gray-50 border-b border-gray-200"
+                    >
+                      {{ t('issue.results.heading') }}
+                    </caption>
+                    <thead>
+                      <tr class="bg-gray-100 text-left text-xs font-semibold uppercase tracking-wide text-gray-700">
+                        <th scope="col" class="px-4 py-2.5 w-[32%]">
+                          {{ t('issue.results.columns.recipient') }}
+                        </th>
+                        <th scope="col" class="px-4 py-2.5 w-[28%]">
+                          {{ t('issue.results.columns.status') }}
+                        </th>
+                        <th scope="col" class="px-4 py-2.5 w-[40%]">
+                          {{ t('issue.results.columns.details') }}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200">
+                      <tr
+                        v-for="(row, idx) in batchResults"
+                        :key="`${row.recipient || 'row'}-${idx}`"
+                        :data-status="row.status"
+                        data-testid="batch-result-row"
+                        class="align-top"
+                      >
+                        <th scope="row" class="issue-results-recipient px-4 py-3 text-left font-medium text-gray-900">
+                          {{ rowRecipientLabel(row, idx) }}
+                        </th>
+                        <td data-col="status" class="px-4 py-3">
+                          <span
+                            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border-2 text-xs font-semibold whitespace-nowrap"
+                            :class="rowStatusBadgeClass(row.status)"
+                            data-testid="row-status-badge"
+                          >
+                            <span class="w-4 h-4 shrink-0" :class="rowStatusIcon(row.status)" aria-hidden="true" />
+                            <span>{{ rowStatusLabel(row.status) }}</span>
+                          </span>
+                        </td>
+                        <td data-col="details" class="px-4 py-3 text-sm text-gray-800" data-testid="row-detail">
+                          {{ rowDetailText(row) }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
 
-                <!-- Error Message -->
-                <div v-if="submissionError" class="rounded-lg bg-red-50 p-4">
-                  <div class="flex">
-                    <div class="flex-shrink-0">
-                      <div class="w-5 h-5 i-heroicons-x-circle text-red-400" />
+                <!-- Top-level Request Error / Uncertain Outcome -->
+                <div
+                  v-if="requestOutcome"
+                  role="alert"
+                  aria-live="assertive"
+                  data-testid="request-outcome"
+                  :data-status="requestOutcome.status"
+                  class="rounded-lg border-2 p-4"
+                  :class="requestOutcome.status === 'not_issued'
+                    ? 'bg-red-50 border-red-400 border-solid text-red-950'
+                    : 'bg-indigo-50 border-indigo-500 border-dotted text-indigo-950'"
+                >
+                  <div class="flex items-start gap-3">
+                    <div class="shrink-0 mt-0.5">
+                      <span
+                        class="w-5 h-5"
+                        :class="requestOutcome.status === 'not_issued'
+                          ? 'i-heroicons-x-circle text-red-700'
+                          : 'i-heroicons-question-mark-circle text-indigo-700'"
+                        aria-hidden="true"
+                      />
                     </div>
-                    <div class="ml-3">
-                      <p class="text-sm font-medium text-red-800">
-                        {{ submissionError }}
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <p class="text-sm font-semibold">
+                        {{ t(requestOutcome.titleKey) }}
+                      </p>
+                      <p class="text-sm">
+                        {{ t(requestOutcome.descriptionKey) }}
+                      </p>
+                      <p v-if="requestOutcome.detail" class="text-xs opacity-90 pt-1">
+                        {{ requestOutcome.detail }}
                       </p>
                     </div>
-                    <div class="ml-auto pl-3">
-                      <div class="-mx-1.5 -my-1.5">
-                        <button type="button" class="inline-flex bg-red-50 rounded-md p-1.5 text-red-500 hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-red-50 focus:ring-red-600" @click="submissionError = null">
-                          <span class="sr-only">Dismiss</span>
-                          <div class="w-5 h-5 i-heroicons-x-mark" />
-                        </button>
-                      </div>
+                    <div class="shrink-0">
+                      <button
+                        type="button"
+                        class="inline-flex items-center justify-center min-h-9 min-w-9 rounded-md p-1.5 hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current"
+                        data-testid="dismiss-request-outcome"
+                        @click="dismissResults"
+                      >
+                        <span class="sr-only">{{ t('issue.results.dismiss') }}</span>
+                        <span class="w-5 h-5 i-heroicons-x-mark" aria-hidden="true" />
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -625,10 +835,10 @@ function formatDate(date: string) {
               <div>
                 <button
                   type="submit"
-                  :disabled="isLoading || !selectedTemplate || recipients.length === 0"
+                  :disabled="!canSubmit"
                   class="w-full flex justify-center py-2 px-4 border border-transparent rounded-full shadow-sm text-white bg-[#00E5C5] hover:bg-[#00E5C5]/90 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#00E5C5] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <span v-if="!isLoading">Issue Certificates</span>
+                  <span v-if="!isLoading">{{ t('issue.issue') }}</span>
                   <div v-else class="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
                 </button>
               </div>
@@ -650,7 +860,6 @@ function formatDate(date: string) {
                   :alt="selectedTemplate.title"
                   class="max-w-full max-h-full object-contain"
                   @error="(e) => console.error('Image failed to load:', (e.target as HTMLImageElement)?.src)"
-                  @load="() => console.log('Image loaded successfully')"
                 >
               </div>
 
@@ -661,7 +870,7 @@ function formatDate(date: string) {
                 </div>
                 <div class="flex items-center justify-between text-sm">
                   <span class="text-text-secondary">Recipients</span>
-                  <span class="font-medium text-text-primary">{{ recipients.length }}</span>
+                  <span class="font-medium text-text-primary">{{ activeRecipientCount }}</span>
                 </div>
                 <div class="flex items-center justify-between text-sm">
                   <span class="text-text-secondary">Issue Date</span>
@@ -692,3 +901,90 @@ function formatDate(date: string) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.issue-results-wrapper {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+.issue-results-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  inline-size: 100%;
+}
+
+.issue-results-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.issue-results-recipient {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+@container (width < 600px) {
+  .issue-results-recipient {
+    overflow-wrap: anywhere;
+  }
+  .issue-results-table,
+  .issue-results-table caption,
+  .issue-results-table thead,
+  .issue-results-table tbody,
+  .issue-results-table tr,
+  .issue-results-table th,
+  .issue-results-table td {
+    display: block;
+  }
+
+  .issue-results-table thead {
+    display: none;
+  }
+
+  .issue-results-table tbody {
+    padding: 0.75rem;
+  }
+
+  .issue-results-table tbody tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.5rem;
+    overflow: hidden;
+  }
+
+  .issue-results-table tbody tr:last-child {
+    margin-block-end: 0;
+  }
+
+  .issue-results-table tbody th {
+    background: #f9fafb;
+    border-bottom: 1px solid #e5e7eb;
+    padding: 0.625rem 0.75rem;
+  }
+
+  .issue-results-table tbody td {
+    padding: 0.5rem 0.75rem;
+  }
+
+  .issue-results-table tbody td[data-col='status']::before {
+    content: var(--label-status) ': ';
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #4b5563;
+    margin-block-end: 0.25rem;
+  }
+
+  .issue-results-table tbody td[data-col='details']::before {
+    content: var(--label-details) ': ';
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #4b5563;
+    margin-block-end: 0.25rem;
+  }
+}
+</style>
